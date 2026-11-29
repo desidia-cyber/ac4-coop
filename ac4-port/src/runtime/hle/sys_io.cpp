@@ -76,7 +76,7 @@ PadState read_port(u32 port, bool deliver = false) {
   // The partner's pad arrives already in the PS3 layout (their port 0 as their game read it,
   // keyboard/mouse bindings included), so it is reported as-is (research8).
   game::coopnet::PadState np;
-  if (port == 1 && game::coopnet::remote_pad(&np)) {
+  if (port == 1 && game::coopnet::remote_pad(&np, deliver)) {
     PadState r;
     r.connected = true;
     // Mask START/SELECT so the partner pausing or opening menus never triggers local UI on port 1.

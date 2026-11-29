@@ -32,6 +32,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "ppu/ppu_recomp.h"
 #include "runtime/game/coop_body.h"
@@ -85,7 +86,9 @@ constexpr u32 kSecondPlayerId = 1001;  // the second body's entity id (the first
 std::atomic<u32> g_scene{0};
 std::atomic<u32> g_scene_toc{0};
 std::atomic<u32> g_container1{0};
-std::atomic<u32> g_builder2{0};
+// sortie scene -> its second builder, until that scene's cleanup (a retry can initialise the next
+// scene before the old one is cleaned up). Guarded by g_mu.
+std::unordered_map<u32, u32> g_builder2;
 std::atomic<u32> g_p2_operator{0};
 std::atomic<bool> g_p2_building{false};
 u32 g_p2_design_guest = 0;  // persistent 0x2000-byte guest buffer: [0..7659] partner AC design, [0x1f00] "ac_1"
@@ -365,6 +368,9 @@ bool coop_on() {
     // Automatically enable co-op whenever host or join mode is configured.
     if (GetEnvironmentVariableA("AC4_COOP_HOST", buf, sizeof buf) > 0) return true;
     if (GetEnvironmentVariableA("AC4_COOP_JOIN", buf, sizeof buf) > 0) return true;
+    if (GetEnvironmentVariableA("AC4_COOP_STEAM_JOIN", buf, sizeof buf) > 0) return true;
+    n = GetEnvironmentVariableA("AC4_COOP_STEAM_HOST", buf, sizeof buf);
+    if (n > 0 && n < sizeof buf && buf[0] != '0') return true;
     return false;
   }();
   return on;
@@ -625,7 +631,10 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
     LOG_E("coop", "COOP: the second builder allocation failed; nothing more done");
     return;
   }
-  g_builder2.store(builder2, std::memory_order_relaxed);
+  {
+    std::lock_guard lk(g_mu);
+    g_builder2[scene] = builder2;
+  }
 
   // (b) its constructor, then the 20 colour bytes (partner's if received, else builder1's).
   ctx.r[1] = sp;
@@ -719,9 +728,15 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
 void hook_ac_scene_cleanup(Ctx& ctx, void (*orig)(Ctx&)) {
   const u32 scene = u32(ctx.r[3]);
   u32 b2 = 0;
-  if (rt::game::coop_on() && scene && scene == g_scene.load(std::memory_order_relaxed)) {
-    b2 = g_builder2.exchange(0, std::memory_order_relaxed);
+  if (rt::game::coop_on() && scene) {
+    std::lock_guard lk(g_mu);
+    if (auto it = g_builder2.find(scene); it != g_builder2.end()) {
+      b2 = it->second;
+      g_builder2.erase(it);
+    }
   }
+  // false: a newer sortie scene has already initialised and owns the co-op objects
+  const bool current = scene == g_scene.load(std::memory_order_relaxed);
   if (b2 && rt::vm::committed(b2, 240)) {
     const u32 pre_a = r32(b2 + kBuilderPreA);
     if (pre_a) {
@@ -738,12 +753,15 @@ void hook_ac_scene_cleanup(Ctx& ctx, void (*orig)(Ctx&)) {
   orig(ctx);
   if (b2 && rt::vm::committed(b2, 240)) {
     const bool ok = call_vdtor(ctx, b2);
-    g_container1.store(0, std::memory_order_relaxed);
-    g_p2_operator.store(0, std::memory_order_relaxed);
-    rt::game::coop_body_reset();
-    rt::game::coop_entities_reset();
-    rt::game::coopsession::reset_mission_objects();
-    LOG_I("coop", "COOP: builder2 0x%08x destroyed on scene cleanup (scene 0x%08x, ok=%d)", b2, scene, ok ? 1 : 0);
+    if (current) {
+      g_container1.store(0, std::memory_order_relaxed);
+      g_p2_operator.store(0, std::memory_order_relaxed);
+      rt::game::coop_body_reset();
+      rt::game::coop_entities_reset();
+      rt::game::coopsession::reset_mission_objects();
+    }
+    LOG_I("coop", "COOP: builder2 0x%08x destroyed on scene cleanup (scene 0x%08x%s, ok=%d)", b2, scene,
+          current ? "" : ", not the current one", ok ? 1 : 0);
   }
 }
 

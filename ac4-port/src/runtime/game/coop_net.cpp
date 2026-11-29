@@ -19,6 +19,7 @@
 
 #include "runtime/game/coop_build.h"
 #include "runtime/game/coop_body.h"
+#include "runtime/game/coop_mac.h"
 #include "runtime/game/coop_net.h"
 #include "runtime/game/coop_session.h"
 #include "runtime/game/coop_steam.h"
@@ -27,11 +28,12 @@
 namespace {
 
 constexpr char kMagic[4] = {'A', 'C', '4', 'C'};
-constexpr uint8_t kVersion = 2;
+constexpr uint8_t kVersion = 3;
 constexpr uint8_t kTypePad = 1;
 constexpr uint8_t kTypeTransform = 2;
 constexpr uint8_t kTypeSnapshot = 3;
 constexpr size_t kHeader = 8;
+constexpr size_t kTagLen = 8;  // UDP with a session password: SipHash of header + payload, appended
 constexpr size_t kPadLen = kHeader + 19;  // + 6 bytes ACKed reliable rising-edge delivery (edge_seq, edge_buttons, edge_ack)
 constexpr size_t kTransformLen = kHeader + 2 + 4 * (3 + 9 + 3) + 12 + 25 + 24 + 8;  // + AP/PA/EN/self_EN/weapons/ammo + flags
 constexpr size_t kMaxDatagram = 1200;  // the largest snapshot datagram (research\26 M2)
@@ -113,8 +115,11 @@ bool g_have_peer = false;
 bool g_started = false;
 
 std::atomic<uint64_t> g_sent{0}, g_recv{0}, g_dropped{0}, g_bad{0};
+bool g_keyed = false;  // AC4_COOP_KEY (UDP only): datagrams without the right tag are ignored
+uint64_t g_key0 = 0, g_key1 = 0;
 std::atomic<uint64_t> g_frames{0};
 std::atomic<uint32_t> g_last_pad_ms{0}, g_last_xform_ms{0}, g_last_sim_ms{0};
+std::atomic<uint32_t> g_last_alive_ms{0};  // any packet from the peer; g_last_pad_ms is pad packets only
 std::atomic<bool> g_seq_reset{false};  // set on peer change/reconnect so a restarted peer's seq=1 is accepted
 int g_sim_latency_ms = 0, g_sim_jitter_ms = 0;  // optional AC4_COOP_SIM_LATENCY_MS / AC4_COOP_SIM_JITTER_MS
 struct DelayedPkt {
@@ -148,6 +153,7 @@ uint16_t g_tx_prev_buttons = 0, g_tx_edge_seq = 0, g_tx_edge_acked = 0;
 std::deque<PendingEdge> g_tx_edges;
 uint16_t g_rx_edge_seq = 0, g_rx_edge_bits = 0;
 int g_rx_edge_ttl = 0;
+uint32_t g_rx_edge_ms = 0;  // when the pending edge arrived: one the game never reads expires
 std::atomic<uint64_t> g_edges_sent{0}, g_edges_acked{0};
 float g_local_pos[3] = {};
 float g_local_rot[9] = {};
@@ -173,6 +179,21 @@ bool env(const char* name, char* buf, size_t n) {
   return got > 0 && got < n;
 }
 
+// Logs at most once every 10 s per message site (a stranger or a wrong password sends continuously).
+bool log_due(uint32_t* last_ms) {
+  const uint32_t now = now_ms();
+  if (*last_ms && now - *last_ms < 10000u) return false;
+  *last_ms = now ? now : 1;
+  return true;
+}
+
+void derive_key(const std::string& password) {
+  const auto* p = reinterpret_cast<const uint8_t*>(password.data());
+  g_key0 = rt::game::coopmac::siphash24(0x4143342d434f4f50ull, 0x6b65792d68616c66ull, p, password.size());
+  g_key1 = rt::game::coopmac::siphash24(0x6b65792d68616c66ull, 0x4143342d434f4f50ull, p, password.size());
+  g_keyed = true;
+}
+
 // Splits "ip:port" (the port may be omitted: 7777).
 bool parse_endpoint(const std::string& s, sockaddr_in* out) {
   std::string ip = s;
@@ -182,6 +203,7 @@ bool parse_endpoint(const std::string& s, sockaddr_in* out) {
     ip = s.substr(0, colon);
     port = unsigned(strtoul(s.substr(colon + 1).c_str(), nullptr, 10));
   }
+  if (port == 0 || port > 65535) return false;
   std::memset(out, 0, sizeof *out);
   out->sin_family = AF_INET;
   out->sin_port = htons(uint16_t(port));
@@ -192,6 +214,21 @@ bool parse_endpoint(const std::string& s, sockaddr_in* out) {
 void note_peer(const sockaddr_in& from) {
   std::lock_guard lk(g_mu);
   if (g_have_peer && from.sin_addr.s_addr == g_peer.sin_addr.s_addr && from.sin_port == g_peer.sin_port) return;
+  // A partner still sending keeps the link: another sender takes over only after the same silence that
+  // counts the partner as gone (a restarted partner on a new port is accepted then).
+  const uint32_t alive = g_last_alive_ms.load(std::memory_order_relaxed);
+  if (g_have_peer && alive && now_ms() - alive <= uint32_t(kPeerTimeout * 1000)) return;
+  // Without a password nothing proves who a sender is, so the place can only be retaken from the
+  // partner's own address (a restarted game gets a new port, not a new address).
+  if (g_have_peer && !g_keyed && from.sin_addr.s_addr != g_peer.sin_addr.s_addr) {
+    static uint32_t last_ms = 0;
+    if (log_due(&last_ms)) {
+      char other[64] = {};
+      inet_ntop(AF_INET, &from.sin_addr, other, sizeof other);
+      LOG_W("coop", "COOP NET: ignored %s: the partner was at another address (restart the host, or set a password, to change partners)", other);
+    }
+    return;
+  }
   g_peer = from;
   g_have_peer = true;
   g_seq_reset.store(true, std::memory_order_relaxed);
@@ -233,8 +270,9 @@ void send_packet(uint8_t type, uint16_t seq, const void* payload, size_t len) {
   } else {
     if (!rt::game::coopsteam::peer_steam_id()) return;
   }
-  uint8_t buf[kMaxDatagram];
-  if (kHeader + len > sizeof buf) return;
+  uint8_t buf[kMaxDatagram + kTagLen];
+  if (kHeader + len > kMaxDatagram) return;
+  size_t total = kHeader + len;
   Header h{};
   std::memcpy(h.magic, kMagic, 4);
   h.version = kVersion;
@@ -242,6 +280,11 @@ void send_packet(uint8_t type, uint16_t seq, const void* payload, size_t len) {
   h.seq = seq;
   std::memcpy(buf, &h, kHeader);
   std::memcpy(buf + kHeader, payload, len);
+  if (g_keyed) {
+    const uint64_t tag = rt::game::coopmac::siphash24(g_key0, g_key1, buf, total);
+    std::memcpy(buf + total, &tag, kTagLen);
+    total += kTagLen;
+  }
   if (g_sim_latency_ms > 0) {
     int delay = g_sim_latency_ms;
     std::lock_guard lk(g_delay_mu);
@@ -253,7 +296,7 @@ void send_packet(uint8_t type, uint16_t seq, const void* payload, size_t len) {
     }
     const uint64_t at = GetTickCount64() + uint64_t(delay);
     if (g_delay_q.size() < 4096) {
-      DelayedPkt dp{at, peer, std::vector<uint8_t>(buf, buf + kHeader + len)};
+      DelayedPkt dp{at, peer, std::vector<uint8_t>(buf, buf + total)};
       // Keep queue sorted by deliver_ms so flush pops in order even with jitter.
       auto it = g_delay_q.end();
       while (it != g_delay_q.begin() && std::prev(it)->deliver_ms > at) --it;
@@ -262,9 +305,9 @@ void send_packet(uint8_t type, uint16_t seq, const void* payload, size_t len) {
     return;
   }
   if (g_transport_steam) {
-    if (!rt::game::coopsteam::send(buf, kHeader + len)) return;
+    if (!rt::game::coopsteam::send(buf, total)) return;
   } else {
-    if (sendto(g_sock, reinterpret_cast<const char*>(buf), int(kHeader + len), 0,
+    if (sendto(g_sock, reinterpret_cast<const char*>(buf), int(total), 0,
                reinterpret_cast<const sockaddr*>(&peer), sizeof peer) == SOCKET_ERROR)
       return;
   }
@@ -281,12 +324,15 @@ void process_datagram(const uint8_t* buf, int n) {
   }
   // Drop out-of-order and duplicate packets within a type. Reset on peer change or after >5 s
   // silence so a restarted partner whose sequence numbers start at 1 is accepted immediately.
+  // The first packet after a reset is taken whatever its number: a partner that has been running for a
+  // while can be past 32767, which a comparison against 0 would read as old.
   static uint16_t last_pad = 0, last_xform = 0;
-  const uint32_t prev_ms = g_last_pad_ms.load(std::memory_order_relaxed);
+  static bool have_pad = false, have_xform = false;
+  const uint32_t prev_ms = g_last_alive_ms.load(std::memory_order_relaxed);
   if (g_seq_reset.exchange(false, std::memory_order_relaxed) ||
       (prev_ms && now_ms() - prev_ms > uint32_t(kPeerTimeout * 1000))) {
-    last_pad = 0;
-    last_xform = 0;
+    have_pad = false;
+    have_xform = false;
     std::lock_guard lk(g_mu);
     g_rx_edge_seq = 0;
     g_rx_edge_bits = 0;
@@ -296,11 +342,12 @@ void process_datagram(const uint8_t* buf, int n) {
   }
   if (h.type == kTypePad) {
     if (n < int(kPadLen)) return;
-    if (int16_t(h.seq - last_pad) <= 0) {
+    if (have_pad && int16_t(h.seq - last_pad) <= 0) {
       g_dropped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     last_pad = h.seq;
+    have_pad = true;
     PadPacket p{};
     std::memcpy(&p, buf + kHeader, sizeof p);
     {
@@ -323,17 +370,20 @@ void process_datagram(const uint8_t* buf, int n) {
         g_rx_edge_seq = p.edge_seq;
         g_rx_edge_bits |= p.edge_buttons;
         g_rx_edge_ttl = 2;  // guarantee at least 2 game reads see brief rising-edge taps
+        g_rx_edge_ms = now_ms();
       }
     }
     g_last_pad_ms = now_ms();
+    g_last_alive_ms = now_ms();
     g_recv.fetch_add(1, std::memory_order_relaxed);
   } else if (h.type == kTypeTransform) {
     if (n < int(kTransformLen)) return;
-    if (int16_t(h.seq - last_xform) <= 0) {
+    if (have_xform && int16_t(h.seq - last_xform) <= 0) {
       g_dropped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     last_xform = h.seq;
+    have_xform = true;
     TransformPacket t{};
     std::memcpy(&t, buf + kHeader, sizeof t);
     {
@@ -368,9 +418,10 @@ void process_datagram(const uint8_t* buf, int n) {
     }
     g_have_xform = true;
     g_last_xform_ms = now_ms();
+    g_last_alive_ms = now_ms();
     g_recv.fetch_add(1, std::memory_order_relaxed);
   } else if (h.type >= 4 && h.type <= 6) {
-    g_last_pad_ms = now_ms();  // any session packet proves the peer is alive
+    g_last_alive_ms = now_ms();  // any session packet proves the peer is alive
     g_recv.fetch_add(1, std::memory_order_relaxed);
     rt::game::coopsession::on_packet(h.type, buf + kHeader, size_t(n) - kHeader);
   } else if (h.type == kTypeSnapshot) {
@@ -379,7 +430,7 @@ void process_datagram(const uint8_t* buf, int n) {
     if (n < int(kHeader + sizeof(SnapshotPayload))) return;
     SnapshotPayload sp{};
     std::memcpy(&sp, buf + kHeader, sizeof sp);
-    g_last_pad_ms = now_ms();
+    g_last_alive_ms = now_ms();  // a snapshot also proves the peer is alive
     if (sp.epoch != rt::game::coopsession::epoch() || !rt::game::coopsession::linked_in_mission()) {
       g_dropped.fetch_add(1, std::memory_order_relaxed);
       return;  // a snapshot of another mission instance, or this side is not in the mission yet
@@ -406,12 +457,12 @@ void process_datagram(const uint8_t* buf, int n) {
       std::memcpy(r.in_btn, w.in_btn, sizeof r.in_btn);
       r.pitch = w.pitch;
       r.pa = w.pa;
+      r.counter = sp.counter;
       if (g_snap_in.size() < 8192) g_snap_in.push_back(r);
     }
     g_snap_recv_recs.fetch_add(count, std::memory_order_relaxed);
     if (sp.counter > g_snap_counter.load(std::memory_order_relaxed)) g_snap_counter = sp.counter;
     g_snap_tag = sp.tag;
-    g_last_pad_ms = now_ms();  // a snapshot also proves the peer is alive
     g_recv.fetch_add(1, std::memory_order_relaxed);
   }
 }
@@ -425,7 +476,7 @@ void receive_all() {
     if (rt::game::coopsteam::take_peer_changed()) g_seq_reset.store(true, std::memory_order_relaxed);
     return;
   }
-  uint8_t buf[kMaxDatagram + 8];
+  uint8_t buf[kMaxDatagram + kTagLen];
   for (int i = 0; i < 128; ++i) {  // bounded: never spin on a busy socket
     sockaddr_in from{};
     int flen = sizeof from;
@@ -440,6 +491,25 @@ void receive_all() {
     if (std::memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion) {
       g_bad.fetch_add(1, std::memory_order_relaxed);
       continue;
+    }
+    if (g_keyed) {  // checked before the sender can become, or pass as, the partner
+      bool ok = n >= int(kHeader + kTagLen);
+      if (ok) {
+        n -= int(kTagLen);
+        uint64_t tag = 0;
+        std::memcpy(&tag, buf + n, kTagLen);
+        ok = tag == rt::game::coopmac::siphash24(g_key0, g_key1, buf, size_t(n));
+      }
+      if (!ok) {
+        g_bad.fetch_add(1, std::memory_order_relaxed);
+        static uint32_t last_ms = 0;
+        if (log_due(&last_ms)) {
+          char ip[64] = {};
+          inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+          LOG_W("coop", "COOP NET: ignored a packet from %s that does not carry this session's password", ip);
+        }
+        continue;
+      }
     }
     // The host takes the peer from the first packet; both sides then only accept that peer.
     if (g_host) note_peer(from);
@@ -490,8 +560,27 @@ bool init() {
     u_long nonblocking = 1;
     ioctlsocket(g_sock, FIONBIO, &nonblocking);
 
+    char key[128]{};
+    const DWORD key_len = GetEnvironmentVariableA("AC4_COOP_KEY", key, sizeof key);
+    if (key_len >= sizeof key) {  // never fall back to an open link when a password was asked for
+      LOG_E("coop", "COOP NET: AC4_COOP_KEY is longer than %zu characters; no link", sizeof key - 1);
+      closesocket(g_sock);
+      g_sock = INVALID_SOCKET;
+      return false;
+    }
+    if (key_len > 0) {
+      derive_key(key);
+      LOG_I("coop", "COOP NET: session password set; packets without it are ignored");
+    }
+
     if (want_host) {
       const unsigned port = unsigned(strtoul(host, nullptr, 10));
+      if (port == 0 || port > 65535) {
+        LOG_E("coop", "COOP NET: bad AC4_COOP_HOST '%s' (want a port, 1-65535); no link", host);
+        closesocket(g_sock);
+        g_sock = INVALID_SOCKET;
+        return false;
+      }
       sockaddr_in addr{};
       addr.sin_family = AF_INET;
       addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -503,7 +592,8 @@ bool init() {
         return false;
       }
       g_host = true;
-      LOG_I("coop", "COOP NET: host, listening on udp/%u (the peer is whoever sends first)", port);
+      LOG_I("coop", "COOP NET: host, listening on udp/%u (the peer is %s)", port,
+            g_keyed ? "whoever sends the session password" : "whoever sends first; set a password if this port is open to the internet");
     } else {
       sockaddr_in addr{};
       if (!parse_endpoint(join, &addr)) {
@@ -610,23 +700,35 @@ void snapshot_totals(uint64_t* sent_recs, uint64_t* sent_pkts, uint64_t* recv_re
 
 uint32_t snapshot_tag() { return g_snap_tag.load(std::memory_order_relaxed); }
 
-bool remote_pad(PadState* out) {
+bool remote_pad(PadState* out, bool deliver) {
   if (!active() || !out) return false;
   if (!rt::game::coopsession::linked_in_mission()) return false;  // menus never see the partner's pad
-  const uint32_t last = g_last_pad_ms.load(std::memory_order_relaxed);
-  if (!last || now_ms() - last > uint32_t(kPadTimeout * 1000)) return false;
+  const uint32_t pad_at = g_last_pad_ms.load(std::memory_order_relaxed);
+  const uint32_t alive_at = g_last_alive_ms.load(std::memory_order_relaxed);
+  if (!pad_at || !alive_at || now_ms() - alive_at > uint32_t(kPadTimeout * 1000)) return false;
+  // The link is up but no pad has come for a while: stay connected, with nothing held.
+  if (now_ms() - pad_at > uint32_t(kPadTimeout * 1000)) {
+    *out = PadState{};
+    return true;
+  }
   std::lock_guard lk(g_mu);
   *out = g_pad;
   if (g_rx_edge_ttl > 0 && g_rx_edge_bits) {
-    out->buttons |= g_rx_edge_bits;
-    if (--g_rx_edge_ttl == 0) g_rx_edge_bits = 0;
+    if (now_ms() - g_rx_edge_ms > uint32_t(kPadTimeout * 1000)) {
+      g_rx_edge_ttl = 0;
+      g_rx_edge_bits = 0;
+    } else {
+      out->buttons |= g_rx_edge_bits;
+      // only a read whose data reaches the game uses up the tap
+      if (deliver && --g_rx_edge_ttl == 0) g_rx_edge_bits = 0;
+    }
   }
   return true;
 }
 
 bool peer_present() {
   if (!active()) return false;
-  const uint32_t last = g_last_pad_ms.load(std::memory_order_relaxed);
+  const uint32_t last = g_last_alive_ms.load(std::memory_order_relaxed);
   return last && now_ms() - last <= uint32_t(kPeerTimeout * 1000);
 }
 
@@ -681,6 +783,25 @@ void set_local_self_weapons(uint8_t active, uint8_t purged) {
   std::lock_guard lk(g_mu);
   g_local_self_wpn_active = active;
   g_local_self_wpn_purged = purged;
+}
+
+void reset_local_state() {
+  std::lock_guard lk(g_mu);
+  std::memset(g_local_pos, 0, sizeof g_local_pos);
+  std::memset(g_local_rot, 0, sizeof g_local_rot);
+  std::memset(g_local_vel, 0, sizeof g_local_vel);
+  g_local_ap = g_local_apmax = 0.0f;
+  g_local_peer_pa = g_local_peer_pamax = 0.0f;
+  g_local_peer_en = g_local_peer_enmax = 0.0f;
+  g_local_peer_en_redline = false;
+  g_local_peer_wpn = WeaponSyncState{};
+  g_local_self_wpn_active = 0xff;
+  g_local_self_wpn_purged = 0;
+  g_local_self_ap = g_local_self_apmax = 0.0f;
+  g_local_self_pa = g_local_self_pamax = 0.0f;
+  g_local_self_en = g_local_self_enmax = 0.0f;
+  g_local_self_en_redline = false;
+  g_local_pitch.store(NAN, std::memory_order_relaxed);
 }
 
 PartnerVitals partner_vitals() {
