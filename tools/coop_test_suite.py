@@ -36,6 +36,8 @@ ALL_OVERLAY_MISSIONS = [
     330, 350, 360, 380, 490, 650, 710,
 ]
 
+JOIN_RECORD_WAIT = 75.0
+
 CHARA_DEATH_MISSIONS = [0, 10, 80, 90, 170, 200, 210, 220, 280, 310, 380, 650]
 
 
@@ -159,6 +161,8 @@ def evaluate(job, host_rec, join_rec):
         return st.upper(), host_rec.get("reason", st)
 
     issues = []
+    if host_rec.get("mission") != job["mission"]:
+        issues.append(f"record_is_for_m{host_rec.get('mission', -1):03d}")
     if not host_rec.get("barrier_ok"):
         issues.append("host_barrier_fail")
     if not host_rec.get("p1_ok") or not host_rec.get("p2_ok"):
@@ -179,6 +183,9 @@ def evaluate(job, host_rec, join_rec):
             issues.append(f"join_lua_err({join_rec['lua_errors']}:{join_rec.get('first_lua_err', '')[:40]})")
         if not join_rec.get("result_synced"):
             issues.append("join_no_result")
+        published, replayed = host_rec.get("host_events", 0), join_rec.get("join_replayed", 0)
+        if published != replayed:
+            issues.append(f"event_count(host={published}, join={replayed})")
 
     # P2 movement check (soft warning if mission locks controls/cutscene at start, hard check otherwise)
     p2_disp = host_rec.get("p2_disp", 0.0)
@@ -253,7 +260,8 @@ def main():
                     j_rec = None
                     if h_rec.get("status") == "completed":
                         ep = h_rec.get("epoch")
-                        wait_end = time.time() + 12.0
+                        # a slow join finishes the result sequence well after the host
+                        wait_end = time.time() + JOIN_RECORD_WAIT
                         while time.time() < wait_end:
                             j_rows = read_jsonl(j_rep)
                             j_missions = [r for r in j_rows if r.get("event") == "mission"]
@@ -321,7 +329,7 @@ def main():
     for k, v in sorted(counts.items()):
         print(f"  {k}: {v}")
     print(f"Report: {md_path}", flush=True)
-    return 0 if counts.get("FAIL", 0) == 0 and counts.get("CRASH", 0) == 0 and counts.get("TIMEOUT", 0) == 0 else 1
+    return 0 if all(k in ("PASS", "SKIP") for k in counts) else 1
 
 
 if __name__ == "__main__":

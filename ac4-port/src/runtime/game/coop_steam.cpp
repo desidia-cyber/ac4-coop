@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -181,7 +182,7 @@ bool g_auto_join = false;
 bool g_join_in_flight = false;
 bool g_lobby_created_handled = false;
 uint64_t g_last_friend_scan_ms = 0;
-uint64_t g_last_skipped_lobby = 0;
+std::vector<uint64_t> g_skipped_lobbies;  // friends' Spacewar lobbies found not to be this game
 std::string g_last_error;
 
 template <typename Fn>
@@ -334,7 +335,8 @@ void scan_friends_for_lobby() {
     FriendGameInfo_t info{};
     if (!g_api.Friends_GetFriendGamePlayed(g_friends, fid, &info)) continue;
     const uint32_t app_id = uint32_t(info.game_id & 0xffffffu);
-    if (app_id == kSpacewarAppId && info.lobby_id != 0 && info.lobby_id != g_last_skipped_lobby) {
+    if (app_id == kSpacewarAppId && info.lobby_id != 0 &&
+        std::find(g_skipped_lobbies.begin(), g_skipped_lobbies.end(), info.lobby_id) == g_skipped_lobbies.end()) {
       LOG_I("coop", "COOP STEAM: found friend %llu in Spacewar lobby %llu",
             (unsigned long long)fid, (unsigned long long)info.lobby_id);
       begin_join_lobby(info.lobby_id);
@@ -393,7 +395,7 @@ void on_lobby_enter(const LobbyEnter_t* ev) {
   if (!tag || std::strcmp(tag, "1") != 0) {
     LOG_W("coop", "COOP STEAM: lobby %llu is not an AC4 co-op game (ac4coop='%s'); leaving",
           (unsigned long long)ev->lobby, tag ? tag : "");
-    g_last_skipped_lobby = ev->lobby;
+    g_skipped_lobbies.push_back(ev->lobby);
     g_api.MM_LeaveLobby(g_mm, ev->lobby);
     if (!g_auto_join) {
       std::lock_guard lk(g_mu);
@@ -677,7 +679,7 @@ bool init(bool host, uint64_t join_lobby_id) {
   g_lobby_created_handled = false;
   g_join_in_flight = false;
   g_last_friend_scan_ms = 0;
-  g_last_skipped_lobby = 0;
+  g_skipped_lobbies.clear();
   g_auto_join = (!host && join_lobby_id == 0);
   g_active.store(true, std::memory_order_relaxed);
 

@@ -189,6 +189,8 @@ int main(int argc, char** argv) {
       std::string ep = next();
       SetEnvironmentVariableA("AC4_COOP", "1");
       SetEnvironmentVariableA("AC4_COOP_JOIN", ep.c_str());
+    } else if (a == "--coop-key") {  // UDP session password, the same on both sides
+      SetEnvironmentVariableA("AC4_COOP_KEY", next().c_str());
     } else if (a == "--coop-steam-host") {
       SetEnvironmentVariableA("AC4_COOP", "1");
       SetEnvironmentVariableA("AC4_COOP_STEAM_HOST", "1");

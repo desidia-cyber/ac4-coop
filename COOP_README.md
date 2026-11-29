@@ -34,6 +34,7 @@ Connect over Valve's Steamworks relay network (`ISteamNetworkingMessages`) using
 `ac4.exe` directly supports:
 - `--coop-host <port>` (e.g. `--coop-host 7777`)
 - `--coop-join <ip:port>` (e.g. `--coop-join 192.168.1.50:7777`)
+- `--coop-key <password>` (direct UDP only; give both sides the same one. The launch scripts ask for it.) Without it, anyone who can reach the host's port can take the partner's place.
 - `--coop-steam-host` (Spacewar AppID 480 host lobby)
 - `--coop-steam-join [lobby_id|auto]` (Spacewar AppID 480 join by lobby ID, friend auto-scan, or Steam invite; also supports Steam's `+connect_lobby <lobby_id>`)
 - Co-op mode automatically enables the second AC, freezes non-player local simulation on the joiner, and auto-detects `payload\overlay_coop` (you can still override with `--test-overlay <path>`).

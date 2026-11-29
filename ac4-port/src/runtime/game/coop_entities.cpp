@@ -322,7 +322,8 @@ void poll_requests() {
   std::fclose(f);
   if (text.empty()) return;
   g_last_req = now;
-  std::fopen(g_req_path.c_str(), "w");  // spent: the driver writes the next request when it wants one
+  // spent: empty it; the driver writes the next request when it wants one
+  if (FILE* w = std::fopen(g_req_path.c_str(), "w")) std::fclose(w);
   LOG_I("coop", "COOP ENT: %zu byte request", text.size());
   size_t i = 0;
   while (i < text.size()) {
@@ -395,11 +396,14 @@ void take_entity(std::vector<Ent>& out, u32 a) {
 // which is the entity pool (its objects sit 0x7080 bytes apart, so the window is ~6 MB and cheap).
 void collect_entities(std::vector<Ent>& out, bool full) {
   out.clear();
-  if (!full && g_pool_lo && g_pool_hi > g_pool_lo && rt::vm::committed(g_pool_lo, g_pool_hi - g_pool_lo)) {
-    for (u32 a = (g_pool_lo + 3) & ~3u; a + kEntHpMax + 4 <= g_pool_hi; a += 4)
-      if (a >= kEntAddrFloor && r32(a) == kActorVt) take_entity(out, a);
+  if (!full && g_pool_lo && g_pool_hi > g_pool_lo) {
+    // the window can span uncommitted gaps (late reinforcements widen it): scan its committed parts
+    for_each_block([&](u32 begin, u32 size) {
+      const u32 from = std::max(begin, g_pool_lo), end = std::min(begin + size, g_pool_hi);
+      for (u32 a = (from + 3) & ~3u; a + kEntHpMax + 4 <= end; a += 4)
+        if (a >= kEntAddrFloor && r32(a) == kActorVt) take_entity(out, a);
+    });
     if (!out.empty()) return;
-    out.clear();
   }
   u32 lo = 0, hi = 0;
   for_each_block([&](u32 begin, u32 size) {
@@ -515,6 +519,8 @@ struct Target {
   bool have = false, have_prev = false;
   bool death_queued = false;
   double death_t = -1e9;
+  uint32_t counter = 0;            // the host snapshot the state came from
+  u32 rec_id = 0, local_id = 0;    // entity ids (host record / here): another id = another entity
 };
 struct SyncedInput {
   uint32_t btn[4] = {};
@@ -522,10 +528,11 @@ struct SyncedInput {
   double at = -1e9;
 };
 std::unordered_map<u32, Target> g_targets;
+// first time a record with a shared id pointed at a far-off entity (snapshot_ingest)
+std::unordered_map<u32, double> g_far_since;
 std::mutex g_kill_mu;
 std::vector<u32> g_pending_kills;
 std::vector<rt::game::PartBreakJob> g_pending_parts;
-std::unordered_map<u32, float> g_pending_hp;
 std::vector<u32> g_pending_enemy_purges;
 struct EntInputRef {
   u32 unit = 0;   // AI unit object (unit+8 == entity, unit+24 == state) when known
@@ -553,7 +560,7 @@ void prune_dead_entity_input(u32 entity) {
 }
 uint64_t g_kills_queued_total = 0;
 std::mutex g_dead_mu;
-std::unordered_set<u32> g_host_dead;
+std::unordered_map<u32, u32> g_host_dead;  // address -> entity id that died there
 uint64_t g_host_dead_logs = 0;
 
 constexpr u32 kAxisOffs[5] = {24u, 28u, 32u, 36u, 48u};
@@ -767,7 +774,12 @@ void snapshot_publish() {
     r.hp = float(ppu::rf32(a + kEntHp));
     {
       std::lock_guard lk(g_dead_mu);
-      if (g_host_dead.count(a) != 0) r.hp = 0.0f;
+      if (auto d = g_host_dead.find(a); d != g_host_dead.end()) {
+        if (d->second == eid)
+          r.hp = 0.0f;
+        else
+          g_host_dead.erase(d);  // the address now holds another entity
+      }
     }
     r.part_state = read_part_state(a);
     r.wpn_active = 0xff;
@@ -846,6 +858,8 @@ void snapshot_publish() {
   g_sent_sec = g_pkts_sec = 0;
 }
 
+constexpr float kMatchRadius = 200.0f;
+
 // Records received this frame go into the interpolation table; nothing is written here.
 void snapshot_ingest() {
   if (!rt::game::coopnet::role_join()) return;
@@ -873,14 +887,44 @@ void snapshot_ingest() {
       if (it != g_id_unique.end() && it->second != 0) addr = it->second;
     }
     if (!addr && recs[i].ord < g_nonplayer_addr.size()) {
-      addr = g_nonplayer_addr[recs[i].ord];
+      const u32 by_ord = g_nonplayer_addr[recs[i].ord];
+      if (rt::vm::committed(by_ord + kEntHpMax + 4, 4) && r32(by_ord + kEntId) == recs[i].entity_id) addr = by_ord;
     }
     if (!addr || addr == b1 || addr == b2 || !rt::vm::committed(addr + kEntHpMax + 4, 4) || r32(addr) != kActorVt) {
       ++g_skip_sec;
       ++g_skip_total;
       continue;
     }
+    const u32 local_id = r32(addr + kEntId);
+    // Enemies with a shared id are matched by address or list position, which is wrong while one
+    // game has not spawned them all yet (m040: a fortress was moved onto its neighbour, 350 units
+    // off, and its sub-script got the neighbour's name). A new match must be close; one that stays
+    // far for 3 s is taken anyway, so a host-side warp cannot leave an enemy unmatched.
+    auto known = g_targets.find(addr);
+    const bool matched = known != g_targets.end() && known->second.have && known->second.rec_id == recs[i].entity_id &&
+                         known->second.local_id == local_id;
+    const auto uq = g_id_unique.find(recs[i].entity_id);
+    if (!matched && (uq == g_id_unique.end() || uq->second != addr)) {
+      float d2 = 0.0f;
+      for (int k = 0; k < 3; ++k) {
+        const float d = float(ppu::rf32(addr + kEntPos + 4 * k)) - recs[i].position[k];
+        d2 += d * d;
+      }
+      if (d2 > kMatchRadius * kMatchRadius && now - g_far_since.emplace(addr, now).first->second < 3.0) {
+        ++g_skip_sec;
+        ++g_skip_total;
+        continue;
+      }
+    }
+    g_far_since.erase(addr);
     Target& t = g_targets[addr];
+    if (t.have && (t.rec_id != recs[i].entity_id || t.local_id != local_id)) t = Target{};
+    // UDP can deliver an older snapshot after a newer one (a long gap accepts any: the host restarted
+    // its count). An equal number is a repeat, or a second record mapped onto this entity.
+    if (t.have && now - t.t_cur < 2.0 && int32_t(recs[i].counter - t.counter) <= 0) continue;
+    t.counter = recs[i].counter;
+    t.rec_id = recs[i].entity_id;
+    t.local_id = local_id;
     if (t.have) {
       std::memcpy(t.prev_pos, t.cur_pos, sizeof t.prev_pos);
       t.t_prev = t.t_cur;
@@ -917,10 +961,15 @@ void snapshot_apply() {
   if (!rt::game::coopnet::role_join() || g_targets.empty() || g_nosnap.load()) return;
   if (!rt::game::coopsession::linked_in_mission()) return;
   const double now = rt::log_time();
+  std::erase_if(g_targets, [](const auto& kv) {
+    const u32 a = kv.first;
+    return !rt::vm::committed(a + kEntHpMax + 4, 4) || r32(a) != kActorVt ||
+           (kv.second.have && r32(a + kEntId) != kv.second.local_id);
+  });
   for (auto& kv : g_targets) {
     const u32 addr = kv.first;
     Target& t = kv.second;
-    if (!t.have || !rt::vm::committed(addr + kEntHpMax + 4, 4) || r32(addr) != kActorVt) continue;
+    if (!t.have) continue;
     double alpha = 1.0;
     if (t.have_prev) {
       const double dt = t.t_cur - t.t_prev;
@@ -967,8 +1016,9 @@ void snapshot_apply() {
       if (!std::isfinite(local_hp) || local_hp <= 0.0f) {
         continue;  // native death/explosion/wreck animation is running cleanly; don't stomp it
       }
-      if (now - t.death_t < 1.5) continue;  // waiting for PPU thread to run f_00a50cb8
-      // Safety fallback only if an immortal/un-killable actor still has local_hp > 0 after 1.5 s:
+      if (now - t.death_t < 8.0) continue;  // waiting for PPU thread to run f_00a50cb8
+      // Safety fallback only if an immortal/un-killable actor still has local_hp > 0 after 8 s (kills
+      // are spread out, so a large group takes a few seconds):
       for (int row = 0; row < 3; ++row)
         for (int c = 0; c < 3; ++c) {
           ppu::wf32(addr + kEntRot + 16 * row + 4 * c, 0.0f);
@@ -993,13 +1043,9 @@ void snapshot_apply() {
         ppu::wf32(addr + 0xf0 + 4 * k, pos[k]);
       }
     }
-    const float prev_local_hp = float(ppu::rf32(addr + kEntHp));
+    // HP is written directly. The game's HP setter (f_00a53900) must not be called here: nothing in
+    // the game calls it, and calling it from the join moved both mechs ~70 km underground (m200).
     ppu::wf32(addr + kEntHp, t.hp);
-    if (std::isfinite(prev_local_hp) && std::isfinite(t.hp) && t.hp > 0.0f &&
-        std::fabs(prev_local_hp - t.hp) > 0.5f) {
-      std::lock_guard lk(g_kill_mu);
-      g_pending_hp[addr] = t.hp;
-    }
     // Tier 1 & Tier 2: re-assert Host enemy InputState and enemy NEXT pitch/PA/weapons every frame.
     if (t.ext_flags & 3u) {
       EntInputRef ref{};
@@ -1097,9 +1143,9 @@ void do_reset() {
     std::lock_guard lk(g_kill_mu);
     g_pending_kills.clear();
     g_pending_parts.clear();
-    g_pending_hp.clear();
     g_pending_enemy_purges.clear();
   }
+  g_far_since.clear();
   {
     std::lock_guard lk(g_ent_input_mu);
     g_ent_input.clear();
@@ -1134,7 +1180,8 @@ void coop_entities_note_dead(u32 addr) {
   if (addr == b1 || addr == b2 || eid == 1000u || eid == 1001u) return;
   prune_dead_entity_input(addr);
   std::lock_guard lk(g_dead_mu);
-  if (g_host_dead.insert(addr).second && g_host_dead_logs < 30) {
+  const bool added = g_host_dead.insert_or_assign(addr, eid).second;
+  if (added && g_host_dead_logs < 30) {
     ++g_host_dead_logs;
     LOG_I("coop", "COOP ENT: host death event 0x%08x (id=%u, hp=%.1f)", addr, eid, double(ppu::rf32(addr + kEntHp)));
   }
@@ -1143,10 +1190,15 @@ void coop_entities_note_dead(u32 addr) {
 size_t coop_entities_drain_kills(u32* out, size_t max) {
   if (!out || !max) return 0;
   std::lock_guard lk(g_kill_mu);
-  const size_t n = g_pending_kills.size() < max ? g_pending_kills.size() : max;
-  for (size_t i = 0; i < n; ++i) out[i] = g_pending_kills[i];
-  g_pending_kills.erase(g_pending_kills.begin(), g_pending_kills.begin() + std::ptrdiff_t(n));
-  return n;
+  // One every 20 ms: 40 destroyed in one frame (m010, a whole group) crashed the join in its sound
+  // threads.
+  static double last_kill = -1e9;
+  const double now = rt::log_time();
+  if (g_pending_kills.empty() || now - last_kill < 0.02) return 0;
+  last_kill = now;
+  out[0] = g_pending_kills.front();
+  g_pending_kills.erase(g_pending_kills.begin());
+  return 1;
 }
 
 size_t coop_entities_drain_part_breaks(PartBreakJob* out, size_t max) {
@@ -1155,17 +1207,6 @@ size_t coop_entities_drain_part_breaks(PartBreakJob* out, size_t max) {
   const size_t n = g_pending_parts.size() < max ? g_pending_parts.size() : max;
   for (size_t i = 0; i < n; ++i) out[i] = g_pending_parts[i];
   g_pending_parts.erase(g_pending_parts.begin(), g_pending_parts.begin() + std::ptrdiff_t(n));
-  return n;
-}
-
-size_t coop_entities_drain_hp_sync(HpSyncJob* out, size_t max) {
-  if (!out || !max) return 0;
-  std::lock_guard lk(g_kill_mu);
-  size_t n = 0;
-  for (auto it = g_pending_hp.begin(); it != g_pending_hp.end() && n < max;) {
-    out[n++] = {it->first, it->second};
-    it = g_pending_hp.erase(it);
-  }
   return n;
 }
 

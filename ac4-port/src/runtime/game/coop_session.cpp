@@ -161,6 +161,16 @@ double g_last_design_send = -1e9;
 
 // Host: events of the current epoch, seq = index + 1.
 std::vector<std::string> g_events;
+// Host: both copies of the mission script (one per player body) run most handlers, each publishing it.
+// The join replays into one copy, so a publication by one copy that the other already made just now is
+// left out. These are the ones the other copy has not matched yet.
+struct Unpaired {
+  std::string call;  // handler name and arguments, without the query results
+  char copy;         // '1' or '2'
+  double at;
+};
+std::vector<Unpaired> g_unpaired;
+constexpr double kPairWindow = 1.0;  // seconds; observed pairs are at most a few frames apart
 double g_last_resend = -1e9;
 uint32_t g_sent_upto = 0;  // highest seq sent at least once
 
@@ -169,7 +179,11 @@ uint32_t g_sent_upto = 0;  // highest seq sent at least once
 std::map<uint32_t, std::string> g_rx;
 std::deque<std::string> g_main_q;
 std::unordered_map<std::string, std::deque<std::string>> g_sub_q;
-std::unordered_map<std::string, uint32_t> g_sub_counts;  // deterministic "<script>#<n>" instance ids
+// Chara/object sub-scripts: one Lua state per script file, shared by every object running it. Instances
+// are told apart by the object behind each call's eventOperation, and named by what both machines agree
+// on: the script, the object's mission id and where it was placed.
+std::map<std::pair<std::string, u32>, std::string> g_sub_ids;  // (script, object address) -> name
+std::unordered_map<std::string, uint32_t> g_sub_counts;        // objects sharing one name: "~2", "~3"
 uint32_t g_rx_next = 1;
 uint32_t g_rx_contig = 0;
 uint32_t g_replayed_count = 0;
@@ -388,10 +402,15 @@ void send_missing_design_chunks() {
 }
 
 void send_event(uint16_t epoch, uint32_t seq, const std::string& text) {
-  uint8_t buf[1100];
+  uint8_t buf[1192];  // a 1200-byte datagram less coop_net's 8-byte header
   EventWire w{};
   w.epoch = epoch;
   w.len = uint16_t(text.size() > sizeof buf - sizeof w ? sizeof buf - sizeof w : text.size());
+  if (w.len < text.size()) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 20)
+      LOG_E("coop", "COOP EV: event #%u is %zu bytes, cut to %u", seq, text.size(), unsigned(w.len));
+  }
   w.seq = seq;
   std::memcpy(buf, &w, sizeof w);
   std::memcpy(buf + sizeof w, text.data(), w.len);
@@ -473,15 +492,16 @@ void update_title() {
 // Leaving a mission is seen as the player's own body going away (a freed body no longer holds the
 // actor vtable); the next sortie sets the phase again.
 void phase_watchdog() {
+  static bool seen_running = false;  // this mission's sortie threads were seen
   if (g_phase.load() != cs::kPlaying) {
     g_body_gone_since = -1;
+    seen_running = false;
     return;
   }
   // The sortie's own threads (frame_policy.cpp: a *SortieScene thread and the mission's FcsManager)
   // are the reliable "a mission is running" signal; a freed body can keep its vtable word for a while.
   const bool ok = rt::game::mission_running();
   const double t = now_s();
-  static bool seen_running = false;
   if (ok) {
     seen_running = true;
     g_body_gone_since = -1;
@@ -500,12 +520,14 @@ void phase_watchdog() {
 
 // --- the Lua channel -------------------------------------------------------------------------
 
-std::string lua_arg1(u32 L) {
+// The string argument `index` (0 = first) of the C function running on L, or empty.
+std::string lua_arg_string(u32 L, u32 index) {
   if (!rt::vm::committed(L, 16)) return {};
   const u32 top = r32(L + 8), base = r32(L + 12);
-  if (top <= base || !rt::vm::committed(base, 8)) return {};
-  if (r32(base) != 4) return {};  // not a string
-  const u32 ts = r32(base + 4);
+  const u32 at = base + 8 * index;
+  if (top <= at || !rt::vm::committed(at, 8)) return {};
+  if (r32(at) != 4) return {};  // not a string
+  const u32 ts = r32(at + 4);
   if (!rt::vm::committed(ts, 16)) return {};
   u32 len = r32(ts + 12);
   if (len > 4000) len = 4000;
@@ -516,10 +538,13 @@ std::string lua_arg1(u32 L) {
 }
 
 u32 g_lua_buf = 0;
+// Guards the buffer across the guest call that copies from it. Its own lock, so the session state is
+// never held while guest code runs; recursive because that code can reach print again.
+std::recursive_mutex g_lua_buf_mu;
 
 // Pushes `s` as the C function's result. Returns the result count for r3.
 int lua_return_string(ppu::Ctx& ctx, u32 L, const std::string& s) {
-  std::lock_guard lk(g_mu);
+  std::lock_guard lk(g_lua_buf_mu);
   if (!g_lua_buf) g_lua_buf = rt::vm::alloc(rt::vm::Area::Main, 0x1000, 0x10);
   if (!g_lua_buf) return 0;
   const u32 n = u32(s.size() < 0xff0 ? s.size() : 0xff0);
@@ -533,6 +558,42 @@ int lua_return_string(ppu::Ctx& ctx, u32 L, const std::string& s) {
   f_002a0bd4(ctx);
   ctx.lr = lr;
   return 1;
+}
+
+// The game object a sub-script's eventOperation (print argument 1) is acting for, or 0. The userdata
+// holds {class record, instance}; the instance's +24 is the object's own event interface, whose +8 is
+// the object (measured on m010/m080/m150/m180/m350, same layout for characters and map objects).
+u32 sub_script_object(u32 L) {
+  if (!rt::vm::committed(L, 16)) return 0;
+  const u32 top = r32(L + 8), base = r32(L + 12);
+  const u32 at = base + 8;
+  if (top <= at || !rt::vm::committed(at, 8) || r32(at) != 7) return 0;
+  const u32 ud = r32(at + 4);
+  const u32 inst = rt::vm::committed(ud + 16, 8) ? r32(ud + 20) : 0;
+  const u32 iface = inst && rt::vm::committed(inst + 24, 4) ? r32(inst + 24) : 0;
+  const u32 obj = iface && rt::vm::committed(iface + 8, 4) ? r32(iface + 8) : 0;
+  if (!obj || (obj & 3) || !rt::vm::committed(obj, 0x50)) return 0;
+  const u32 vt = r32(obj);
+  return vt >= 0x10100000u && vt < 0x10200000u ? obj : 0;
+}
+
+// The instance name of the sub-script call running on L; "" when its object cannot be found.
+// `fresh` (from Initial) names the object anew, also when its address was used before.
+std::string sub_script_instance(u32 L, const std::string& script, bool fresh) {
+  const u32 obj = sub_script_object(L);
+  if (!obj) return {};
+  std::lock_guard lk(g_mu);
+  if (!fresh)
+    if (auto it = g_sub_ids.find({script, obj}); it != g_sub_ids.end()) return it->second;
+  long at[3] = {};
+  for (u32 i = 0; i < 3; ++i) {
+    const float v = float(ppu::rf32(obj + 0x40 + i * 4));
+    if (std::isfinite(v) && std::fabs(v) < 1e7f) at[i] = std::lround(v);
+  }
+  std::string name = ac4::strprintf("%s@%d:%ld,%ld,%ld", script.c_str(), int(r32(obj + 4)), at[0], at[1], at[2]);
+  if (const uint32_t n = ++g_sub_counts[name]; n > 1) name += ac4::strprintf("~%u", n);
+  g_sub_ids[{script, obj}] = name;
+  return name;
 }
 
 // Replays a host-originated native player-object call (from an unpatched mXXX_mission.000 chara
@@ -601,8 +662,11 @@ void exec_native_player_event(ppu::Ctx& ctx, const std::string& payload) {
   const u32 obj1 = g_player_obj[1].load(std::memory_order_relaxed);
   const u32 obj2 = g_player_obj[2].load(std::memory_order_relaxed);
   LOG_W("coop", "COOP NATIVE join replays %s(r4=%u, r5=%u) on p1=0x%08x p2=0x%08x", kind.c_str(), a4, a5, obj1, obj2);
-  if (obj1) call_player_obj_method(ctx, obj1, slot, fn, a4, a5);
-  if (obj2 && obj2 != obj1) call_player_obj_method(ctx, obj2, slot, fn, a4, a5);
+  // A call on player 2's object reaches player 1's too (player_redirect), so calling both would run it
+  // twice on player 1.
+  const auto live = [](u32 o) { return o && rt::vm::committed(o, 4) && r32(o) == kPlayerObjVt; };
+  const u32 target = live(obj2) ? obj2 : obj1;
+  if (target) call_player_obj_method(ctx, target, slot, fn, a4, a5);
 }
 
 void publish_native_event(const char* kind, u32 a4, u32 a5) {
@@ -650,7 +714,11 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
   if (verb == "ev") {  // host: a top-level handler is about to run
     if (!host()) return 0;
     const uint16_t ep = g_epoch.load();
+    const std::string call = rest.substr(0, rest.find('\x03'));  // handler name and arguments
+    const std::string copy_arg = lua_arg_string(L, 1);
+    const char copy = (copy_arg == "1" || copy_arg == "2") ? copy_arg[0] : 0;
     uint32_t seq = 0;
+    bool paired = false;
     {
       std::lock_guard lk(g_mu);
       if (ep) {
@@ -659,30 +727,51 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
         // g_events never floods with thousands of duplicate distance ticks.
         const bool level_dist = (rest.rfind("OnNear_", 0) == 0 || rest.rfind("OnFar_", 0) == 0);
         if (level_dist && !g_events.empty() && g_events.back() == rest) return 0;
-        g_events.push_back(rest);
-        seq = uint32_t(g_events.size());
-        g_sent_upto = seq;
+        if (copy) {
+          const double t = now_s();
+          std::erase_if(g_unpaired, [t](const Unpaired& u) { return t - u.at > kPairWindow; });
+          for (auto it = g_unpaired.begin(); it != g_unpaired.end(); ++it)
+            if (it->copy != copy && it->call == call) {
+              g_unpaired.erase(it);
+              paired = true;
+              break;
+            }
+          if (!paired) g_unpaired.push_back({call, copy, t});
+        }
+        if (!paired) {
+          g_events.push_back(rest);
+          seq = uint32_t(g_events.size());
+          g_sent_upto = seq;
+        }
       }
-      ++g_events_sec;
+      if (!paired) ++g_events_sec;
     }
     if (seq) send_event(ep, seq, rest);
+    if (paired) {
+      static std::atomic<int> skipped{0};
+      if (skipped.fetch_add(1) < 200)
+        LOG_I("coop", "COOP EV host epoch %u: player %c's copy ran %s too (already published)", ep, copy,
+              call.substr(0, 120).c_str());
+    }
     {
       // test aid: the repeating autokill stops once a success-type handler has run (in any copy)
-      const std::string head = rest.substr(0, rest.find(''));
+      const std::string head = rest.substr(0, rest.find('\x02'));
       if (head.find("Destroyed") != std::string::npos || head.find("Success") != std::string::npos) g_kill_epoch = ep;
     }
     static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 2000)
+    if (!paired && logged.fetch_add(1) < 2000)
       LOG_I("coop", "COOP EV host #%u epoch %u: %s", seq, ep, rest.substr(0, 160).c_str());
     return 0;
   }
-  if (verb == "sid") {  // chara/obj sub-script deterministic instance id ("<script>#<n>")
-    std::string sid;
-    {
-      std::lock_guard lk(g_mu);
-      const uint32_t idx = ++g_sub_counts[rest];
-      sid = ac4::strprintf("%s#%u", rest.c_str(), idx);
+  // chara/obj sub-script instance name: "sinit" from Initial, "sid" from a handler or the poll timer
+  if (verb == "sinit" || verb == "sid") {
+    const std::string sid = sub_script_instance(L, rest, verb == "sinit");
+    if (sid.empty()) {
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1) < 20) LOG_W("coop", "COOP SUB: no object behind a call of %s; it is not mirrored", rest.c_str());
+      return 0;
     }
+    if (verb == "sinit") LOG_I("coop", "COOP SUB instance %s", sid.c_str());
     return lua_return_string(ctx, L, sid);
   }
   if (verb == "sev") {  // host: a chara/obj sub-script handler ran
@@ -811,19 +900,24 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
 }
 
 uint16_t new_epoch() {
-  if (!g_epoch_counter) g_epoch_counter = uint16_t((GetTickCount64() >> 6) & 0x7f00);
+  if (!g_epoch_counter) {
+    // A restarted host must not repeat a recent run's epochs: the join keeps the one it already played.
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    uint64_t x = uint64_t(q.QuadPart) ^ (uint64_t(GetCurrentProcessId()) << 32) ^ GetTickCount64();
+    x *= 0x9e3779b97f4a7c15ull;
+    g_epoch_counter = uint16_t((x >> 48) & 0x7fff);
+  }
   ++g_epoch_counter;
   g_epoch_counter &= 0x7fff;
   if (!g_epoch_counter) g_epoch_counter = 1;
   return g_epoch_counter;
 }
 
-void reset_rx() {
-  std::lock_guard lk(g_mu);
+void reset_rx_locked() {
   g_rx.clear();
   g_main_q.clear();
   g_sub_q.clear();
-  g_sub_counts.clear();
   g_rx_next = 1;
   g_rx_contig = 0;
   g_replayed_count = 0;
@@ -900,7 +994,7 @@ bool on_sortie_start(ppu::Ctx& ctx) {
     {
       std::lock_guard lk(g_mu);
       g_events.clear();
-      g_sub_counts.clear();
+      g_unpaired.clear();
       g_sent_upto = 0;
       if (g_at_on) {
         g_at_stats = TestStats{};
@@ -936,15 +1030,21 @@ bool on_sortie_start(ppu::Ctx& ctx) {
     g_join_ready = true;
     return false;
   }
-  if (p.phase >= cs::kSortie && p.phase <= cs::kPlaying && p.epoch && p.key && net::peer_present()) {
+  // A host already playing cannot be joined: this side would miss OnMissionStart and wait at the
+  // barrier alone. The confirm only marks the join ready, as with no host sortie at all.
+  if (p.phase >= cs::kSortie && p.phase <= cs::kBarrier && p.epoch && p.key && net::peer_present()) {
     if (p.key != mine)
       LOG_W("coop", "COOP SESSION: join's sortie (index %u) replaced by the host's (index %u)", mine & 0xffff,
             p.key & 0xffff);
     key_decode(p.key, ctx);
-    reset_rx();
     g_key = p.key;
     g_mission = 0;
-    g_epoch = p.epoch;
+    {
+      // the queues and the epoch change together: a late event of the previous mission cannot slip in
+      std::lock_guard lk(g_mu);
+      reset_rx_locked();
+      g_epoch = p.epoch;
+    }
     g_join_played = p.epoch;
     g_phase = cs::kSortie;
     g_join_ready = false;
@@ -964,8 +1064,8 @@ bool on_sortie_start(ppu::Ctx& ctx) {
     return true;
   }
   if (!g_join_ready)
-    LOG_W("coop", "COOP SESSION: join is ready (chose index %u) before the host started a sortie; it waits on the mission screen",
-          mine & 0xffff);
+    LOG_W("coop", "COOP SESSION: join is ready (chose index %u) %s; it waits on the mission screen", mine & 0xffff,
+          p.phase == cs::kPlaying && p.epoch ? "while the host is mid-mission" : "before the host started a sortie");
   g_join_ready = true;
   return false;
 }
@@ -1125,12 +1225,16 @@ void reset_mission_objects() {
   g_player_obj[1].store(0, std::memory_order_relaxed);
   g_player_obj[2].store(0, std::memory_order_relaxed);
   g_lua_handler_depth.store(0, std::memory_order_relaxed);
-  std::lock_guard lk(g_mu);
-  g_sub_counts.clear();
 }
 
 void note_scene_init() {
   if (!net::active()) return;
+  {
+    // the one point both machines pass before the mission's scripts run their Initial
+    std::lock_guard lk(g_mu);
+    g_sub_ids.clear();
+    g_sub_counts.clear();
+  }
   if (host() && g_phase.load() != cs::kSortie) {
     // Entered Ac4SortieScene::Init without going through MissionSelectScene (e.g. Retry Mission
     // or New Game prologue m000): draw a fresh epoch and clear previous events.
@@ -1138,7 +1242,7 @@ void note_scene_init() {
     {
       std::lock_guard lk(g_mu);
       g_events.clear();
-      g_sub_counts.clear();
+      g_unpaired.clear();
       g_sent_upto = 0;
     }
     g_epoch = ep;
@@ -1148,17 +1252,16 @@ void note_scene_init() {
   } else if (join() && g_phase.load() != cs::kSortie) {
     // Join clicked Retry (or started New Game m000) directly without going through MissionSelectScene:
     // clear epoch so load_barrier adopts host's fresh retry/prologue epoch seamlessly.
-    reset_rx();
-    Peer p;
     {
-      std::lock_guard lk(g_mu);
-      p = g_peer;
-    }
-    if ((p.phase == cs::kSortie || p.phase == cs::kBarrier) && p.epoch && p.epoch != g_epoch.load()) {
-      g_epoch = p.epoch;
-      g_join_played = p.epoch;
-    } else {
-      g_epoch = 0;  // on_packet() will adopt host's new epoch as soon as host enters kSortie/kBarrier
+      std::lock_guard lk(g_mu);  // queues and epoch change together, as in on_sortie_start
+      reset_rx_locked();
+      const Peer p = g_peer;
+      if ((p.phase == cs::kSortie || p.phase == cs::kBarrier) && p.epoch && p.epoch != g_epoch.load()) {
+        g_epoch = p.epoch;
+        g_join_played = p.epoch;
+      } else {
+        g_epoch = 0;  // on_packet() will adopt host's new epoch as soon as host enters kSortie/kBarrier
+      }
     }
     g_phase = cs::kSortie;
     LOG_W("coop", "COOP SESSION: join sortie init without menu accept (retry/prologue) -> epoch %u", g_epoch.load());
@@ -1590,7 +1693,7 @@ namespace ppu {
 // scripts reach the engine's: hooking only the stock one left the co-op runtime silent (run s28b).
 static bool lua_print_common(Ctx& ctx, const char* which) {
   const u32 L = u32(ctx.r[3]);
-  const std::string a = lua_arg1(L);
+  const std::string a = lua_arg_string(L, 0);
   if (a.size() >= 2 && a[0] == '\1' && a[1] == 'C') {
     static std::atomic<int> seen{0};
     if (seen.fetch_add(1) < 3) LOG_I("coop", "COOP LUA: channel via the %s print (L 0x%08x)", which, L);

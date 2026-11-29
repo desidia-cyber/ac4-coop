@@ -4,10 +4,12 @@
 // Native C++ over WinSock (ws2_32), not the guest's sys_net. Gated by the environment:
 //   AC4_COOP_HOST=<udp port>     listen on that port; the peer is whoever sends the first packet
 //   AC4_COOP_JOIN=<ip>:<port>    send to that address; the peer is fixed
+//   AC4_COOP_KEY=<password>      UDP: both sides set the same one; each datagram then ends in an 8-byte
+//                                SipHash tag and datagrams without it are ignored (coop_mac.h)
 // With neither set nothing is opened and every function here is a no-op, so a normal run is unchanged.
 //
 // Wire format, little-endian, 8-byte header + payload:
-//   { char magic[4] = "AC4C"; u8 version = 1; u8 type; u16 seq; } + payload
+//   { char magic[4] = "AC4C"; u8 version = 3; u8 type; u16 seq; } + payload
 //   type 1 (pad):       u16 buttons, s16 lx, ly, rx, ry, u8 lt, rt, u8 port
 //   type 2 (transform): s16 mission tag, 3 floats position, 9 floats rotation row-major, 3 floats velocity
 // Out-of-order and duplicate packets are dropped by seq within a type.
@@ -41,8 +43,10 @@ void set_local_pad(const PadState& p);
 void pump();
 // Sends a session datagram (coop_session.cpp) of the given type.
 void send_raw(uint8_t type, const void* payload, size_t len);
-bool remote_pad(PadState* out);
-// True while a peer is considered present (a packet within the last second).
+// The peer's pad (port 1). `deliver` is true only for a read whose data the game receives: such reads
+// use up a pending button tap; connection checks pass false.
+bool remote_pad(PadState* out, bool deliver);
+// True while a peer is considered present (any packet within the last 5 seconds).
 bool peer_present();
 
 // The transform of the LOCAL player's AC (the values sent as type 2). Called once per frame by the
@@ -65,6 +69,10 @@ void set_local_peer_weapons(const WeaponSyncState& w);
 void set_local_self_vitals(float ap, float apmax, float pa, float pamax);
 void set_local_self_en(float en, float enmax, bool redline);
 void set_local_self_weapons(uint8_t active, uint8_t purged);
+// Forgets everything set by the set_local_* calls. Called whenever the bodies they were read from go
+// away: a transform sent before the new bodies are ready must not carry the previous mission's
+// position, AP or weapon state under the new mission's epoch.
+void reset_local_state();
 // The local player AC's vertical look pitch in radians (from look control +48, so mouse vertical aim
 // replicates to the partner's AC2 even though mouse pitch bypasses the right stick).
 void set_local_pitch(float pitch);
@@ -120,6 +128,7 @@ struct SnapshotRecord {
   uint32_t in_btn[4];     // InputState +0, +4, +8, +12 (boost, QB, OB, AA, fire R/L/back/shoulder)
   float pitch;            // enemy NEXT LookControl +48 (radians)
   float pa;               // enemy NEXT PrimalArmorObject +724 (current PA)
+  uint32_t counter;       // which whole snapshot it came in (set on receive), so an older one is not applied
 };
 
 // Host: send `n` records as one snapshot. Returns the number of datagrams sent (0 when not the host).

@@ -1,10 +1,11 @@
 ﻿# Launch Armored Core 4 in 2-Player Campaign Co-op (HOST mode)
 # Usage:
-#   .\play_coop_host.ps1 [-Port 7777] [-Data run\data] [-Disc disc] [-Fps 60] [-Windowed]
+#   .\play_coop_host.ps1 [-Port 7777] [-Password <pw>] [-Data run\data] [-Disc disc] [-Fps 60] [-Windowed]
 #   .\play_coop_host.ps1 -Steam [-Data run\data] [-Disc disc] [-Fps 60] [-Windowed]
 param(
   [int]$Port = 7777,
   [switch]$Steam,
+  [AllowEmptyString()][string]$Password,
   [string]$Data = "run\data",
   [string]$Disc = "disc",
   [string]$Fps = "60",
@@ -34,6 +35,10 @@ if ($Steam) {
 } else {
   Write-Host "=== Armored Core 4 — 2-Player Co-op [HOST] ===" -ForegroundColor Cyan
   Write-Host "Listening on UDP port $Port (allow UDP/$Port through Windows Firewall if playing over LAN/Internet)."
+  if (-not $PSBoundParameters.ContainsKey('Password')) {
+    $Password = Read-Host "Session password, the same on both PCs (Enter for none)"
+  }
+  if (-not $Password) { Write-Host "No password: anyone who can reach this port can take the partner's place." -ForegroundColor Yellow }
 }
 Write-Host "Data folder : $dataAbs"
 Write-Host "Mission pack: $overlayAbs"
@@ -52,5 +57,6 @@ if ($Steam) {
   $argsList += @('--coop-host', "$Port")
 }
 if ($Windowed) { $argsList += '--windowed' }
+if (-not $Steam -and $Password) { $argsList += @('--coop-key', $Password) }
 
 & $exe @argsList

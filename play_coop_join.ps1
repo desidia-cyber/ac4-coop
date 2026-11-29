@@ -1,11 +1,12 @@
 ﻿# Launch Armored Core 4 in 2-Player Campaign Co-op (JOIN mode)
 # Usage:
-#   .\play_coop_join.ps1 -HostAddr 192.168.1.10 [-Port 7777] [-Data run\data] [-LocalTest] [-Windowed]
+#   .\play_coop_join.ps1 -HostAddr 192.168.1.10 [-Port 7777] [-Password <pw>] [-Data run\data] [-LocalTest] [-Windowed]
 #   .\play_coop_join.ps1 -Steam [-LobbyId <id>] [-Data run\data] [-Windowed]
 param(
   [string]$HostAddr = "",
   [int]$Port = 7777,
   [switch]$Steam,
+  [AllowEmptyString()][string]$Password,
   [string]$LobbyId = "",
   [string]$Data = "",
   [string]$Disc = "disc",
@@ -25,6 +26,9 @@ if (-not $Steam -and -not $HostAddr) {
     $HostAddr = Read-Host "Enter Host IP address (press Enter for 127.0.0.1)"
     if (-not $HostAddr) { $HostAddr = "127.0.0.1" }
   }
+}
+if (-not $Steam -and -not $LocalTest -and -not $PSBoundParameters.ContainsKey('Password')) {
+  $Password = Read-Host "Session password set on the Host (Enter for none)"
 }
 if (-not $Data) {
   $Data = if ($LocalTest -or (-not $Steam -and $HostAddr -eq "127.0.0.1")) { "run\data2" } else { "run\data" }
@@ -75,5 +79,6 @@ if ($Steam) {
   $argsList += @('--coop-join', "${HostAddr}:${Port}")
 }
 if ($Windowed) { $argsList += '--windowed' }
+if (-not $Steam -and $Password) { $argsList += @('--coop-key', $Password) }
 
 & $exe @argsList

@@ -84,7 +84,12 @@ if __COOP_RT == nil then
 						r = ( r + r2 ) * 0.5
 					end
 				elseif name == "GetDistEntityPair" then
-					if arg[ 2 ] == p1 then
+					-- a destroyed second player no longer counts as near anything
+					local eo = arg[ 1 ]
+					local okap, ap2 = pcall( function() return eo:GetApRateOfAC( 1001 ) end )
+					if okap and type( ap2 ) == "number" and ap2 <= 0 then
+						-- keep player 1's distance
+					elseif arg[ 2 ] == p1 then
 						local ok2, r2 = pcall( f, arg[ 1 ], 1001, arg[ 3 ] )
 						if ok2 and type( r2 ) == "number" and r2 >= 0 and r2 < r then r = r2 end
 					elseif arg[ 3 ] == p1 then
@@ -102,7 +107,7 @@ if __COOP_RT == nil then
 	function R.wrapq_globals()
 		local names = {}
 		for k, v in pairs( _G ) do
-			if type( v ) == "function" and R.isquery( k ) and R.qorig[ k ] == nil then table.insert( names, k ) end
+			if type( v ) == "function" and R.isquery( k ) and R.qorig[ k ] == nil and R.orig[ k ] == nil then table.insert( names, k ) end
 		end
 		for _, k in ipairs( names ) do
 			R.qorig[ k ] = _G[ k ]
@@ -200,12 +205,23 @@ if __COOP_RT == nil then
 			local r = { pcall( f, unpack( arg ) ) }
 			print( "\1Chend" )
 			R.depth = 0
-			-- published after the run: the query results it saw go with it ("\3" then "\2"-separated)
-			print( "\1Cev\2" .. s .. "\3" .. table.concat( R.q, "\2" ) )
+			-- published after the run: the query results it saw go with it ("\3" then "\2"-separated).
+			-- The second argument says which player's copy ran it: the port drops the other copy's
+			-- publication of the same call, so the join runs it once.
+			print( "\1Cev\2" .. s .. "\3" .. table.concat( R.q, "\2" ), R.who )
 			R.q = nil
 			if not r[ 1 ] then error( r[ 2 ], 0 ) end
 			table.remove( r, 1 )
 			return unpack( r )
+		end
+	end
+	-- join: the polling makes garbage all mission long, and the game's Lua states share one small
+	-- heap that ran out before Lua's own threshold started a collection (frozen game, m040 after
+	-- ~35 s). Collect about once a second.
+	function R.gc()
+		R.polls = ( R.polls or 0 ) + 1
+		if math.mod( R.polls, 10 ) == 0 and collectgarbage ~= nil then
+			collectgarbage()
 		end
 	end
 	function __CoopPoll( eventOperation )
@@ -245,6 +261,7 @@ if __COOP_RT == nil then
 				end
 			end
 		end
+		R.gc()
 		SetTimerWithHandler( eventOperation, %(timer)d, 0.1, "__CoopPoll" )
 	end
 	function R.install_initial()
@@ -258,6 +275,7 @@ if __COOP_RT == nil then
 			-- each copy drives and sends the player actions aimed at the second one (ending flow, mission
 			-- CAP, mission mode, immortal) to the first, the local player (research/28, runs s28h-s28s).
 			local who = print( "\1Cwho", eventOperation )
+			R.who = who
 			-- The script watches ENTITY_ID__PLAYER (1000) for death and for leaving the mission area.
 			-- The second player's body is entity 1001 (the port renumbers it, research/28 s28y), so
 			-- on the host, the second copy also watches 1001 with the same callbacks: the join's death
@@ -417,7 +435,7 @@ if __COOP_SRT == nil then
 	R.orig = {}
 	R.qorig = {}
 	R.eo = nil
-	R.sid = nil
+	R.mts = {}
 	local function ser( v )
 		local t = type( v )
 		if t == "number" then return "n" .. tostring( v )
@@ -449,12 +467,18 @@ if __COOP_SRT == nil then
 		end
 		return out
 	end
+	-- host: what the handler read (game state, random numbers, difficulty); join: the replayed handler
+	-- gets the same results in the same order, as in the main mission script
+	function R.isquery( k )
+		return type( k ) == "string" and ( string.find( k, "^Get" ) or string.find( k, "^Is" ) or string.find( k, "^Difficulty" ) or string.find( k, "^Random" ) ) ~= nil
+	end
 	function R.qwrap( f )
 		return function( ... )
 			if R.depth == 0 or R.inq then return f( unpack( arg ) ) end
 			if R.rq ~= nil then
 				R.rqi = R.rqi + 1
 				local v = R.rq[ R.rqi ]
+				-- "u": an object (an event interface, the value manager): this machine's own one
 				if v ~= nil and v ~= "u" then return des( v ) end
 			end
 			R.inq = true
@@ -462,15 +486,42 @@ if __COOP_SRT == nil then
 			R.inq = false
 			if not ok then error( r, 0 ) end
 			if R.q ~= nil then table.insert( R.q, ser( r ) ) end
+			if type( r ) == "userdata" then R.wrapq_methods( r ) end
 			return r
 		end
 	end
-	function R.wrapq_rng()
-		for _, k in ipairs( { "RandomRangeInt", "RandomRangeFloat", "DifficultyIsNormal" } ) do
-			if type( _G[ k ] ) == "function" and R.qorig[ k ] == nil then
-				R.qorig[ k ] = _G[ k ]
-				_G[ k ] = R.qwrap( _G[ k ] )
+	-- the methods of eventOperation and of the objects it hands out, through each one's metatable
+	function R.wrapq_methods( u )
+		if type( u ) ~= "userdata" then return end
+		local ok, mt = pcall( getmetatable, u )
+		if not ok or type( mt ) ~= "table" or R.mts[ mt ] then return end
+		R.mts[ mt ] = true
+		local idx = mt.__index
+		if type( idx ) == "table" then
+			for k, v in pairs( idx ) do
+				if type( v ) == "function" and R.isquery( k ) then idx[ k ] = R.qwrap( v ) end
 			end
+		elseif type( idx ) == "function" then
+			local cache = {}
+			mt.__index = function( t, k )
+				local v = idx( t, k )
+				if type( v ) == "function" and R.isquery( k ) then
+					if cache[ k ] == nil then cache[ k ] = R.qwrap( v ) end
+					return cache[ k ]
+				end
+				return v
+			end
+		end
+	end
+	function R.wrapq_globals()
+		local names = {}
+		for k, v in pairs( _G ) do
+			-- not the handlers (some are named Get...): those must run on replay, not return a value
+			if type( v ) == "function" and R.isquery( k ) and R.qorig[ k ] == nil and R.orig[ k ] == nil then table.insert( names, k ) end
+		end
+		for _, k in ipairs( names ) do
+			R.qorig[ k ] = _G[ k ]
+			_G[ k ] = R.qwrap( _G[ k ] )
 		end
 		if type( math ) == "table" and type( math.random ) == "function" and R.qorig[ "math.random" ] == nil then
 			R.qorig[ "math.random" ] = math.random
@@ -483,8 +534,10 @@ if __COOP_SRT == nil then
 		R.orig[ name ] = f
 		_G[ name ] = function( ... )
 			if R.depth > 0 then return f( unpack( arg ) ) end
-			if type( arg[ 1 ] ) == "userdata" then R.eo = arg[ 1 ] end
+			if type( arg[ 1 ] ) == "userdata" then R.eo = arg[ 1 ]; R.wrapq_methods( arg[ 1 ] ) end
 			if R.role == "join" then return end
+			-- which object this call is for, asked before the handler can destroy it
+			local sid = print( "\1Csid\2%(script)s", arg[ 1 ] )
 			local s = name
 			for i = 1, arg.n do s = s .. "\2" .. ser( arg[ i ] ) end
 			R.depth = 1
@@ -493,8 +546,8 @@ if __COOP_SRT == nil then
 			local r = { pcall( f, unpack( arg ) ) }
 			print( "\1Chend" )
 			R.depth = 0
-			if R.sid ~= nil then
-				print( "\1Csev\2" .. R.sid .. "\2" .. s .. "\3" .. table.concat( R.q, "\2" ) )
+			if sid ~= nil then
+				print( "\1Csev\2" .. sid .. "\2" .. s .. "\3" .. table.concat( R.q, "\2" ) )
 			end
 			R.q = nil
 			if not r[ 1 ] then error( r[ 2 ], 0 ) end
@@ -502,11 +555,24 @@ if __COOP_SRT == nil then
 			return unpack( r )
 		end
 	end
+	-- join: the polling makes garbage all mission long, and the game's Lua states share one small
+	-- heap that ran out before Lua's own threshold started a collection (frozen game, m040 after
+	-- ~35 s). Collect about once a second.
+	function R.gc()
+		R.polls = ( R.polls or 0 ) + 1
+		if math.mod( R.polls, 40 ) == 0 and collectgarbage ~= nil then
+			collectgarbage()
+		end
+	end
 	function __CoopSubPoll( eventOperation )
 		R.eo = eventOperation
-		if R.poll_cmd ~= nil then
+		R.wrapq_methods( eventOperation )
+		-- every instance has its own timer; each takes only the events of its own object
+		local sid = print( "\1Csid\2%(script)s", eventOperation )
+		if sid ~= nil then
+			local cmd = "\1Cspoll\2" .. sid
 			for k = 1, 64 do
-				local s = print( R.poll_cmd )
+				local s = print( cmd )
 				if s == nil then break end
 				local cut = string.find( s, "\3", 1, 1 )
 				local head, tail = s, ""
@@ -525,11 +591,15 @@ if __COOP_SRT == nil then
 					local ok, err = pcall( f, unpack( a ) )
 					print( "\1Chend" )
 					R.depth = 0
+					if R.rqi ~= table.getn( R.rq ) then
+						print( "\1Clog\2sub replay " .. sid .. " " .. tostring( name ) .. ": " .. R.rqi .. " query(ies) here, " .. table.getn( R.rq ) .. " on the host" )
+					end
 					R.rq = nil
-					if not ok then print( "\1Clog\2sub replay " .. tostring( R.sid ) .. ":" .. tostring( name ) .. " failed: " .. tostring( err ) ) end
+					if not ok then print( "\1Clog\2sub replay " .. sid .. ":" .. tostring( name ) .. " failed: " .. tostring( err ) ) end
 				end
 			end
 		end
+		R.gc()
 		SetTimerWithHandler( eventOperation, %(timer)d, 0.15, "__CoopSubPoll" )
 	end
 	function R.install_initial()
@@ -538,8 +608,7 @@ if __COOP_SRT == nil then
 		R.init_done = true
 		_G[ "Initial" ] = function( eventOperation )
 			R.eo = eventOperation
-			R.sid = print( "\1Csid\2%(script)s" )
-			if R.sid ~= nil then R.poll_cmd = "\1Cspoll\2" .. R.sid end
+			print( "\1Csinit\2%(script)s", eventOperation )
 			init( eventOperation )
 			if R.role == "join" then
 				SetTimerWithHandler( eventOperation, %(timer)d, 0.15, "__CoopSubPoll" )
@@ -550,7 +619,7 @@ end
 if __COOP_SRT.role == "host" or __COOP_SRT.role == "join" then
 	for _, n in ipairs( { %(names)s } ) do __COOP_SRT.wrap( n ) end
 	__COOP_SRT.install_initial()
-	__COOP_SRT.wrapq_rng()
+	__COOP_SRT.wrapq_globals()
 end
 -- ===== end of the co-op sub-script runtime =====
 '''

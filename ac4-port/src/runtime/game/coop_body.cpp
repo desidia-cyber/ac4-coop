@@ -206,6 +206,7 @@ std::vector<u32> g_pending_purges;
 
 struct WpnDebounce {
   double sw_mismatch_since[2] = {-1.0, -1.0};
+  uint32_t sw_state[2] = {0, 0};  // local selected/target and the owner's selection the timer runs for
   double purge_mismatch_since[6] = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
   uint8_t purge_queued_mask = 0;
 };
@@ -218,16 +219,26 @@ void reconcile_body_weapons(int which, u32 body, uint8_t want_active, uint8_t wa
   const double now = rt::log_time();
   WpnDebounce& db = g_wpn_db[which];
   constexpr double kDebounce = 0.40;  // survive normal RTT without fighting in-flight inputs
-  // 1) Active weapon switch reconciliation (right = bank 0, left = bank 1).
+  // A weapon switch reaches the two games at different times: the relayed button arrives before the
+  // owner's new state does, and switches the game makes by itself happen on each side's own clock
+  // (measured about 1.5 s apart). Only a mismatch where nothing changes for this long is a real one.
+  constexpr double kSwitchSettle = 3.0;
+  // 1) Active weapon switch reconciliation (right = bank 0, left = bank 1), for the partner's AC only.
+  // Which weapon is selected is its owner's choice: body1 (this player's own AC) is never switched by
+  // the other side, or each side would keep chasing the other's slightly older state.
   const u32 banks[2] = {wm + kWpnBankR, wm + kWpnBankL};
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < 2 && which == 2; ++b) {
     const uint8_t want = uint8_t((want_active >> (b * 4)) & 0x0fu);
     const s32 cnt = s32(r32(banks[b] + 48));
     const s32 cur = s32(r32(banks[b]));
     const s32 tgt = s32(r32(banks[b] + 4));
     if (want < 4 && s32(want) < cnt && cur != s32(want) && tgt != s32(want)) {
-      if (db.sw_mismatch_since[b] < 0.0) db.sw_mismatch_since[b] = now;
-      if (now - db.sw_mismatch_since[b] >= kDebounce) {
+      const uint32_t state = (uint32_t(cur & 0xff) << 16) | (uint32_t(tgt & 0xff) << 8) | want;
+      if (db.sw_mismatch_since[b] < 0.0 || db.sw_state[b] != state) {
+        db.sw_mismatch_since[b] = now;
+        db.sw_state[b] = state;
+      }
+      if (now - db.sw_mismatch_since[b] >= kSwitchSettle) {
         ppu::w32(banks[b] + 4, u32(want));  // target_idx -> native weapon-switch animation
         db.sw_mismatch_since[b] = -1.0;
         LOG_I("coop", "COOP WPN: body%d %s bank switched %d -> %u (reconciled)", which, b == 0 ? "R" : "L", cur,
@@ -456,7 +467,7 @@ void poke_frame() {
   const u32 body = rt::game::coop_body(2);
   if (!body) {
     LOG_W("coop", "COOP POKE: no body2 yet; test dropped");
-    std::fopen(g_poke_path.c_str(), "w");
+    if (FILE* w = std::fopen(g_poke_path.c_str(), "w")) std::fclose(w);
     return;
   }
   const u32 off = u32(strtoul(off_s, nullptr, 0));
@@ -468,7 +479,7 @@ void poke_frame() {
   const double before = ppu::rf32(body + off);
   wf32(body + off, before + delta);
   const double after = ppu::rf32(body + off);
-  std::fopen(g_poke_path.c_str(), "w");  // truncate: this test is spent
+  if (FILE* w = std::fopen(g_poke_path.c_str(), "w")) std::fclose(w);  // truncate: this test is spent
   LOG_W("coop", "COOP POKE: body2 0x%08x +0x%x %.4f -> %.4f (delta %.4f), one frame", body, off, before, after, delta);
 }
 
@@ -638,10 +649,7 @@ void net_frame() {
     }
   }
 
-  rt::game::coopnet::PadState pad;
-  rt::game::coopnet::remote_pad(&pad);   // the pad itself reaches the game through sys_io's port 1
-  rt::game::coopnet::frame(pad);
-
+  rt::game::coopnet::frame({});  // the partner's pad reaches the game through sys_io's port 1
   // What to apply: the peer's AC1 drives this instance's AC2; the host's AP & PA for this player's AC
   // (its AC2) drive the join's own AC1.
   const u32 b2 = rt::game::coop_body(2);
@@ -762,6 +770,7 @@ void coop_body_reset() {
     g_obj[i].store(0, std::memory_order_relaxed);
     g_wpn_db[i] = WpnDebounce{};
   }
+  rt::game::coopnet::reset_local_state();
   std::lock_guard lk(g_purge_mu);
   g_pending_purges.clear();
 }
