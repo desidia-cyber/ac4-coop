@@ -4,6 +4,8 @@
 #include <deque>
 #include <set>
 
+#include "runtime/film_trace.h"
+#include "runtime/game/frame_policy.h"
 #include "runtime/lv2/lv2.h"
 #include "runtime/lv2/sync.h"
 
@@ -156,7 +158,7 @@ s32 sys_cond_destroy(u32 id) {
   g_cond.remove(id);
   return CELL_OK;
 }
-s32 sys_cond_wait(u32 id, u64 timeout) {
+s32 sys_cond_wait(ppu::Ctx& ctx, u32 id, u64 timeout) {
   auto c = g_cond.get(id);
   if (!c) return CELL_ESRCH;
   Mutex& mx = *c->mx;
@@ -168,6 +170,11 @@ s32 sys_cond_wait(u32 id, u64 timeout) {
   c->queue.push_back(me);
   bool ok = wait_us(c->cv, lk, timeout, [&] { return c->woken.count(me) != 0; });
   if (!c->woken.erase(me)) c->queue.erase(std::find(c->queue.begin(), c->queue.end(), me));  // timed out
+  if (game::movie_playing()) {  // before the mutex is taken: the film player needs it to finish
+    lk.unlock();
+    game::movie_settle(ctx.cia);
+    lk.lock();
+  }
   // Reacquire the mutex (timeouts still reacquire before returning).
   fair_acquire(mx.o, mx.cv, lk, me, 0);
   mx.o.count = saved;
@@ -433,15 +440,21 @@ s32 sys_event_queue_receive(ppu::Ctx& ctx, u32 id, u32 dummy, u64 timeout) {
   ctx.r[7] = e.d3;
   return CELL_OK;
 }
-s32 sys_event_queue_tryreceive(u32 id, u32 arr, s32 size, Ptr<be32> number) {
+s32 sys_event_queue_tryreceive(ppu::Ctx& ctx, u32 id, u32 arr, s32 size, Ptr<be32> number) {
   auto q = g_queue.get(id);
   if (!q) return CELL_ESRCH;
   if (size < 0) return CELL_EINVAL;
-  std::lock_guard lk(q->m);
+  std::unique_lock lk(q->m);
+  if (!q->events.empty() && game::movie_playing()) {
+    lk.unlock();
+    game::movie_settle(ctx.cia);
+    lk.lock();
+  }
   s32 n = 0;
   while (n < size && !q->events.empty()) {
     Event e = q->events.front();
     q->events.pop_front();
+    filmtrace::note("event taken", id, e.d1, e.d2, q->events.size());
     u32 a = arr + 32 * u32(n++);
     ppu::w64(a, e.source);
     ppu::w64(a + 8, e.d1);
@@ -553,7 +566,9 @@ s32 event_queue_send(u32 queue, u64 source, u64 d1, u64 d2, u64 d3) {
   if (!q) return CELL_ESRCH;
   {
     std::lock_guard lk(q->m);
-    if (s32(q->events.size()) >= q->size) return CELL_EBUSY;
+    // A waiting thread is handed its event directly on LV2 and takes no room in the queue; here it
+    // collects the event once the host has scheduled it, so its event must not count as queued.
+    if (s32(q->events.size()) >= q->size + s32(q->waiters)) return CELL_EBUSY;
     q->events.push_back({source, d1, d2, d3});
   }
   q->cv.notify_one();

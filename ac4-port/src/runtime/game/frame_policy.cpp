@@ -9,10 +9,16 @@
 #include "runtime/game/frame_policy.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #include "runtime/gpu/display.h"
+#include "runtime/log.h"
+#include "runtime/ppu_runtime.h"
+#include "runtime/ppu_thread.h"
 
 namespace rt::game {
 namespace {
@@ -62,6 +68,43 @@ bool scene_alive(const std::string& name) {
 
 bool mission_running() { return g_gameplay.load(std::memory_order_relaxed); }
 bool movie_playing() { return g_movie.load(std::memory_order_relaxed); }
+
+// A film's calls and events cross two threads: the player's control thread (libsail, guest priority
+// 900) and the game's (1001, lower). The control thread sends an event or answers a call before it has
+// finished the state change behind it (it posts itself a message for the rest). On the console it
+// outranks the game's thread and is through within microseconds; here the host may stop it right
+// there for many milliseconds. The game then makes its next call in the old state, the call is
+// refused, and the game's movie object gives up without ever closing the film: the screen stays as it
+// is for good (briefings and the title screen, one film in forty with every processor busy). So the
+// game's thread goes on only once the control thread has emptied its message queue.
+void movie_settle(u32 cia) {
+  constexpr u32 kEventPoll = 0x00d2f710;   // the game's movie object takes one event (sys_event_queue_tryreceive)
+  constexpr u32 kCallAnswer = 0x0a40b610;  // libsail: a call's wait for the control thread's answer (sys_cond_wait)
+  constexpr u32 kIdleWait = 0x0a4128fc;    // libsail: the control thread's wait for a message (r31: queue, +4 count)
+  if (cia != kEventPoll && cia != kCallAnswer) return;
+  const auto busy = [] {
+    bool any = false;
+    thread_for_each(
+        [](PpuThread& t, void* out) {
+          if (t.state != 1 || t.name != kMoviePlayer) return;
+          const char* call = t.in_call.load(std::memory_order_acquire);
+          if (!call || std::strcmp(call, "sys_cond_wait") != 0 || t.ctx.cia != kIdleWait || ppu::r32(u32(t.ctx.r[31]) + 4) != 0)
+            *static_cast<bool*>(out) = true;
+        },
+        &any);
+    return any;
+  };
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  for (int i = 0; busy(); ++i) {
+    if (std::chrono::steady_clock::now() > until) {
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1) < 5) LOG_W("movie", "the film player is still busy after 2 s (0x%08x); the game goes on", cia);
+      return;
+    }
+    if (i < 20) std::this_thread::yield();
+    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
 
 void thread_started(const std::string& name) {
   if (is_scene(name)) {

@@ -20,6 +20,12 @@ void coop_body_frame();
 // A body's world position as the layout work established it. False while the body is unknown.
 bool coop_body_position(int which, double out[3]);
 
+// Join: the host has body `which` (1 this player's AC, 2 the host's own) alive; true while it has not
+// said anything yet.
+bool coop_player_alive_on_host(int which);
+// Join: true once per mission when the host reported that body destroyed and it still stands here.
+bool coop_take_player_death(int which);
+
 // A new sortie: the previous mission's bodies are gone.
 void coop_body_reset();
 

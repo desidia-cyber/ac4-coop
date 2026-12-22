@@ -507,6 +507,20 @@ bool pos_valid(const float p[3]) {
 
 uint16_t g_spawn_offset_epoch = 0;
 
+// Join: what the host says about the two players' ACs, [1] and [2]: 0 nothing yet, 1 alive, 2 destroyed
+// (the destruction has to be played here), 3 destroyed and handed over (coop_take_player_death).
+std::atomic<int> g_host_life[3];
+
+void note_host_life(int which, float ap, float apmax) {
+  if (apmax < 1000.0f || !std::isfinite(ap)) return;  // no AC behind these numbers (before the build)
+  if (ap > 0.0f) {
+    g_host_life[which].store(1, std::memory_order_relaxed);
+  } else {
+    int alive = 1;
+    g_host_life[which].compare_exchange_strong(alive, 2, std::memory_order_relaxed);
+  }
+}
+
 void maybe_apply_spawn_offset(u32 b1, u32 b2) {
   const uint16_t ep = rt::game::coopsession::epoch();
   if (!ep || g_spawn_offset_epoch == ep || !rt::game::coopsession::linked_in_mission()) return;
@@ -655,7 +669,15 @@ void net_frame() {
   const u32 b2 = rt::game::coop_body(2);
   rt::game::coopnet::Transform t;
   if (!rt::game::coopnet::remote_transform(&t)) return;
-  if (rt::game::coopnet::role_join() && b1 && t.apmax >= 1000.0f && t.ap >= 0.0f && t.ap <= t.apmax &&
+  if (rt::game::coopnet::role_join()) {
+    note_host_life(1, t.ap, t.apmax);
+    note_host_life(2, t.self_ap, t.self_apmax);
+    // The host's own AC keeps the host's AP here as well, as the enemies do.
+    if (b2 && t.self_apmax >= 1000.0f && t.self_ap > 0.0f && t.self_ap <= t.self_apmax && rt::vm::committed(b2 + kBodyApMax, 4) &&
+        float(ppu::rf32(b2 + kBodyAp)) > 0.0f && t.self_ap <= float(ppu::rf32(b2 + kBodyApMax)))
+      wf32(b2 + kBodyAp, t.self_ap);
+  }
+  if (rt::game::coopnet::role_join() && b1 && g_host_life[1].load(std::memory_order_relaxed) != 2 && t.apmax >= 1000.0f && t.ap >= 0.0f && t.ap <= t.apmax &&
       rt::vm::committed(b1 + kBodyAp, 4)) {
     static float last_ap = -1.0f;
     const float before = float(ppu::rf32(b1 + kBodyAp));
@@ -769,6 +791,7 @@ void coop_body_reset() {
     g_body[i].store(0, std::memory_order_relaxed);
     g_obj[i].store(0, std::memory_order_relaxed);
     g_wpn_db[i] = WpnDebounce{};
+    g_host_life[i].store(0, std::memory_order_relaxed);
   }
   rt::game::coopnet::reset_local_state();
   std::lock_guard lk(g_purge_mu);
@@ -791,6 +814,15 @@ size_t coop_body_drain_purges(u32* out_slots, size_t max) {
   for (size_t i = 0; i < n; ++i) out_slots[i] = g_pending_purges[i];
   g_pending_purges.erase(g_pending_purges.begin(), g_pending_purges.begin() + std::ptrdiff_t(n));
   return n;
+}
+
+bool coop_player_alive_on_host(int which) {
+  return which >= 1 && which <= 2 && g_host_life[which].load(std::memory_order_relaxed) < 2;
+}
+
+bool coop_take_player_death(int which) {
+  int reported = 2;
+  return which >= 1 && which <= 2 && g_host_life[which].compare_exchange_strong(reported, 3, std::memory_order_relaxed);
 }
 
 u32 coop_body(int which) { return (which >= 1 && which <= 2) ? g_body[which].load(std::memory_order_relaxed) : 0; }

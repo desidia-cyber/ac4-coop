@@ -174,6 +174,20 @@ double g_last_report = -1e9;
 
 uint32_t now_ms() { return uint32_t(GetTickCount64() & 0xffffffffu); }
 
+// Why the partner's packets had to be refused, for the window title and the HUD (link_problem).
+enum Refused : uint8_t { kRefusedNone = 0, kRefusedVersion, kRefusedKey };
+std::atomic<uint8_t> g_refused{kRefusedNone}, g_refused_version{0};
+std::atomic<uint32_t> g_refused_ms{0};
+std::atomic<uint32_t> g_started_ms{0};
+bool g_wanted = false;
+std::string g_init_error, g_join_name;  // set by init(), before any other thread reads them
+
+void note_refused(Refused why, uint8_t version = 0) {
+  g_refused_version.store(version, std::memory_order_relaxed);
+  g_refused_ms.store(now_ms(), std::memory_order_relaxed);
+  g_refused.store(why, std::memory_order_relaxed);
+}
+
 bool env(const char* name, char* buf, size_t n) {
   DWORD got = GetEnvironmentVariableA(name, buf, DWORD(n));
   return got > 0 && got < n;
@@ -194,20 +208,73 @@ void derive_key(const std::string& password) {
   g_keyed = true;
 }
 
-// Splits "ip:port" (the port may be omitted: 7777).
-bool parse_endpoint(const std::string& s, sockaddr_in* out) {
-  std::string ip = s;
+// A whole decimal port number, 1-65535 (0: not one).
+unsigned parse_port(const std::string& s) {
+  if (s.empty() || s.size() > 5 || s.find_first_not_of("0123456789") != std::string::npos) return 0;
+  const unsigned long v = std::strtoul(s.c_str(), nullptr, 10);
+  return v >= 1 && v <= 65535 ? unsigned(v) : 0;
+}
+
+std::string trimmed(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+  return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// "address[:port]" (default 7777); the address is an IPv4 address or a host name (a dynamic DNS or VPN
+// name). `why` says what is wrong with it otherwise.
+bool parse_endpoint(const std::string& text, sockaddr_in* out, std::string* why) {
+  std::string name = trimmed(text);
   unsigned port = 7777;
-  size_t colon = s.find_last_of(':');
-  if (colon != std::string::npos) {
-    ip = s.substr(0, colon);
-    port = unsigned(strtoul(s.substr(colon + 1).c_str(), nullptr, 10));
+  if (const size_t colon = name.find(':'); colon != std::string::npos) {
+    if (name.find(':', colon + 1) != std::string::npos) {
+      *why = "'" + name + "' looks like an IPv6 address; the host's IPv4 address is needed";
+      return false;
+    }
+    port = parse_port(name.substr(colon + 1));
+    if (!port) {
+      *why = "'" + name.substr(colon + 1) + "' is not a port number (1-65535)";
+      return false;
+    }
+    name.resize(colon);
   }
-  if (port == 0 || port > 65535) return false;
+  if (name.empty()) {
+    *why = "no host address was given";
+    return false;
+  }
   std::memset(out, 0, sizeof *out);
   out->sin_family = AF_INET;
   out->sin_port = htons(uint16_t(port));
-  if (inet_pton(AF_INET, ip.c_str(), &out->sin_addr) != 1) return false;
+  if (inet_pton(AF_INET, name.c_str(), &out->sin_addr) == 1) return true;
+  addrinfo hints{}, *found = nullptr;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  const int rc = getaddrinfo(name.c_str(), nullptr, &hints, &found);
+  if (rc != 0 || !found) {
+    *why = "the host address '" + name + "' was not found (error " + std::to_string(rc) + ")";
+    return false;
+  }
+  out->sin_addr = reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr;
+  freeaddrinfo(found);
+  return true;
+}
+
+// A datagram of this protocol and version.
+bool header_ok(const uint8_t* buf, int n, Header* h) {
+  if (n < int(kHeader)) return false;
+  std::memcpy(h, buf, kHeader);
+  if (std::memcmp(h->magic, kMagic, 4) != 0) {
+    g_bad.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if (h->version != kVersion) {
+    g_bad.fetch_add(1, std::memory_order_relaxed);
+    note_refused(kRefusedVersion, h->version);
+    static uint32_t last_ms = 0;
+    if (log_due(&last_ms))
+      LOG_W("coop", "COOP NET: ignored a packet of co-op protocol v%u (this game speaks v%u); both players need the same release",
+            unsigned(h->version), unsigned(kVersion));
+    return false;
+  }
   return true;
 }
 
@@ -315,13 +382,8 @@ void send_packet(uint8_t type, uint16_t seq, const void* payload, size_t len) {
 }
 
 void process_datagram(const uint8_t* buf, int n) {
-  if (n < int(kHeader)) return;
   Header h{};
-  std::memcpy(&h, buf, kHeader);
-  if (std::memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion) {
-    g_bad.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
+  if (!header_ok(buf, n, &h)) return;
   // Drop out-of-order and duplicate packets within a type. Reset on peer change or after >5 s
   // silence so a restarted partner whose sequence numbers start at 1 is accepted immediately.
   // The first packet after a reset is taken whatever its number: a partner that has been running for a
@@ -359,7 +421,10 @@ void process_datagram(const uint8_t* buf, int n) {
       g_pad.ry = p.ry;
       g_pad.lt = p.lt;
       g_pad.rt = p.rt;
-      if (p.edge_ack && (g_tx_edge_acked == 0 || int16_t(p.edge_ack - g_tx_edge_acked) > 0)) {
+      // An ack past the last edge sent is from before this game was restarted: the partner still counts
+      // the previous run's edges. Taking it would mark every new tap as delivered.
+      const bool sent = g_tx_edge_seq && int16_t(p.edge_ack - g_tx_edge_seq) <= 0;
+      if (p.edge_ack && sent && (g_tx_edge_acked == 0 || int16_t(p.edge_ack - g_tx_edge_acked) > 0)) {
         g_tx_edge_acked = p.edge_ack;
         while (!g_tx_edges.empty() && int16_t(g_tx_edge_acked - g_tx_edges.front().seq) >= 0) {
           g_tx_edges.pop_front();
@@ -386,6 +451,16 @@ void process_datagram(const uint8_t* buf, int n) {
     have_xform = true;
     TransformPacket t{};
     std::memcpy(&t, buf + kHeader, sizeof t);
+    // These go straight into the partner's AC: a body half torn down on the sending side can read as
+    // anything, and one bad number in a body's matrix would never leave it again.
+    float place[15];
+    std::memcpy(place, buf + kHeader + sizeof t.mission_tag, sizeof place);
+    for (float v : place)
+      if (!std::isfinite(v)) {
+        g_bad.fetch_add(1, std::memory_order_relaxed);
+        g_last_alive_ms = now_ms();
+        return;
+      }
     {
       std::lock_guard lk(g_mu);
       g_xform.mission_tag = t.mission_tag;
@@ -482,15 +557,32 @@ void receive_all() {
     int flen = sizeof from;
     int n = recvfrom(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
     if (n == SOCKET_ERROR) {
-      if (WSAGetLastError() != WSAEWOULDBLOCK) g_bad.fetch_add(1, std::memory_order_relaxed);
+      const int err = WSAGetLastError();
+      if (err == WSAEWOULDBLOCK) return;
+      g_bad.fetch_add(1, std::memory_order_relaxed);
+      // One bad datagram (longer than any of ours, or an ICMP "port unreachable" for one we sent) says
+      // nothing about the ones queued behind it.
+      if (err == WSAEMSGSIZE || err == WSAECONNRESET || err == WSAENETRESET) continue;
       return;
     }
-    if (n < int(kHeader)) continue;
+    if (!g_host) {  // the join's peer is fixed: nobody else is worth a look
+      std::lock_guard lk(g_mu);
+      if (g_have_peer && (from.sin_addr.s_addr != g_peer.sin_addr.s_addr || from.sin_port != g_peer.sin_port)) continue;
+    }
     Header h{};
-    std::memcpy(&h, buf, kHeader);
-    if (std::memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion) {
-      g_bad.fetch_add(1, std::memory_order_relaxed);
-      continue;
+    if (!header_ok(buf, n, &h)) continue;
+    if (!g_keyed) {
+      // A pad packet has a fixed length; 8 bytes more are the tag of a sender that uses a password. It
+      // refuses everything sent from here, so taking its packets would only look like a connection.
+      static uint32_t tagged_ms = 0;
+      if (h.type == kTypePad && n == int(kPadLen + kTagLen)) {
+        tagged_ms = now_ms() ? now_ms() : 1;
+        note_refused(kRefusedKey);
+        static uint32_t last_ms = 0;
+        if (log_due(&last_ms))
+          LOG_W("coop", "COOP NET: the other side uses a session password and this side has none; its packets are ignored");
+      }
+      if (tagged_ms && now_ms() - tagged_ms < 5000u) continue;
     }
     if (g_keyed) {  // checked before the sender can become, or pass as, the partner
       bool ok = n >= int(kHeader + kTagLen);
@@ -502,6 +594,7 @@ void receive_all() {
       }
       if (!ok) {
         g_bad.fetch_add(1, std::memory_order_relaxed);
+        note_refused(kRefusedKey);
         static uint32_t last_ms = 0;
         if (log_due(&last_ms)) {
           char ip[64] = {};
@@ -525,15 +618,33 @@ void receive_all() {
 
 namespace rt::game::coopnet {
 
+namespace {
+// The link was asked for and cannot start: logged, and kept for the message the player gets (main.cpp).
+bool init_failed(const std::string& why) {
+  g_init_error = why;
+  LOG_E("coop", "COOP NET: %s; no link", why.c_str());
+  if (g_sock != INVALID_SOCKET) {
+    closesocket(g_sock);
+    g_sock = INVALID_SOCKET;
+  }
+  return false;
+}
+}  // namespace
+
+const std::string& init_error() { return g_init_error; }
+bool wanted() { return g_wanted; }
+
 bool init() {
   if (g_started) return active();
   g_started = true;
-  char host[64]{}, join[128]{}, steam_host[32]{}, steam_join[64]{};
+  g_started_ms = now_ms();
+  char host[64]{}, join[300]{}, steam_host[32]{}, steam_join[64]{};
   bool want_steam_host = env("AC4_COOP_STEAM_HOST", steam_host, sizeof steam_host) && steam_host[0] != '0';
   bool want_steam_join = env("AC4_COOP_STEAM_JOIN", steam_join, sizeof steam_join);
   bool want_host = env("AC4_COOP_HOST", host, sizeof host);
   bool want_join = env("AC4_COOP_JOIN", join, sizeof join);
   if (!want_steam_host && !want_steam_join && !want_host && !want_join) return false;
+  g_wanted = true;
 
   if (want_steam_host || want_steam_join) {
     uint64_t join_lid = 0;
@@ -541,67 +652,58 @@ bool init() {
       join_lid = std::strtoull(steam_join, nullptr, 10);
     }
     if (!rt::game::coopsteam::init(want_steam_host, join_lid)) {
-      LOG_E("coop", "COOP NET: Steam Spacewar transport failed to initialize; no link");
-      return false;
+      const std::string why = rt::game::coopsteam::last_error();
+      return init_failed(why.empty() ? "the Steam connection could not be started" : why);
     }
     g_transport_steam = true;
     g_host = want_steam_host;
   } else {
     WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-      LOG_E("coop", "COOP NET: WSAStartup failed; no link");
-      return false;
-    }
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return init_failed("Windows networking could not be started");
     g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (g_sock == INVALID_SOCKET) {
-      LOG_E("coop", "COOP NET: socket() failed (%d); no link", WSAGetLastError());
-      return false;
-    }
+    if (g_sock == INVALID_SOCKET) return init_failed("socket() failed (" + std::to_string(WSAGetLastError()) + ")");
     u_long nonblocking = 1;
     ioctlsocket(g_sock, FIONBIO, &nonblocking);
+    // An ICMP "port unreachable" (the partner's game is not up yet, or just closed) would otherwise make
+    // recvfrom fail with WSAECONNRESET once for every packet sent.
+    constexpr DWORD kUdpConnReset = _WSAIOW(IOC_VENDOR, 12);  // SIO_UDP_CONNRESET
+    BOOL report = FALSE;
+    DWORD got_bytes = 0;
+    WSAIoctl(g_sock, kUdpConnReset, &report, sizeof report, nullptr, 0, &got_bytes, nullptr, nullptr);
+    // Room for what arrives while this game is busy loading; the default 64 KiB is half a second of a
+    // large mission's snapshots, and the newest datagrams are the ones dropped.
+    int rcvbuf = 512 * 1024;
+    setsockopt(g_sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof rcvbuf);
 
     char key[128]{};
     const DWORD key_len = GetEnvironmentVariableA("AC4_COOP_KEY", key, sizeof key);
-    if (key_len >= sizeof key) {  // never fall back to an open link when a password was asked for
-      LOG_E("coop", "COOP NET: AC4_COOP_KEY is longer than %zu characters; no link", sizeof key - 1);
-      closesocket(g_sock);
-      g_sock = INVALID_SOCKET;
-      return false;
-    }
+    if (key_len >= sizeof key)  // never fall back to an open link when a password was asked for
+      return init_failed("the session password is longer than " + std::to_string(sizeof key - 1) + " characters");
     if (key_len > 0) {
       derive_key(key);
       LOG_I("coop", "COOP NET: session password set; packets without it are ignored");
     }
 
     if (want_host) {
-      const unsigned port = unsigned(strtoul(host, nullptr, 10));
-      if (port == 0 || port > 65535) {
-        LOG_E("coop", "COOP NET: bad AC4_COOP_HOST '%s' (want a port, 1-65535); no link", host);
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-        return false;
-      }
+      const unsigned port = parse_port(trimmed(host));
+      if (!port) return init_failed("'" + std::string(host) + "' is not a port number (1-65535)");
       sockaddr_in addr{};
       addr.sin_family = AF_INET;
       addr.sin_addr.s_addr = htonl(INADDR_ANY);
       addr.sin_port = htons(uint16_t(port));
       if (bind(g_sock, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == SOCKET_ERROR) {
-        LOG_E("coop", "COOP NET: bind udp/%u failed (%d); no link", port, WSAGetLastError());
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-        return false;
+        const int err = WSAGetLastError();
+        return init_failed(err == WSAEADDRINUSE || err == WSAEACCES
+                               ? "UDP port " + std::to_string(port) + " is already in use (is another co-op host running?)"
+                               : "UDP port " + std::to_string(port) + " could not be opened (error " + std::to_string(err) + ")");
       }
       g_host = true;
       LOG_I("coop", "COOP NET: host, listening on udp/%u (the peer is %s)", port,
             g_keyed ? "whoever sends the session password" : "whoever sends first; set a password if this port is open to the internet");
     } else {
       sockaddr_in addr{};
-      if (!parse_endpoint(join, &addr)) {
-        LOG_E("coop", "COOP NET: bad AC4_COOP_JOIN '%s' (want ip:port); no link", join);
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-        return false;
-      }
+      std::string why;
+      if (!parse_endpoint(join, &addr, &why)) return init_failed(why);
       {
         std::lock_guard lk(g_mu);
         g_peer = addr;
@@ -609,7 +711,8 @@ bool init() {
       }
       char ip[64] = {};
       inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof ip);
-      LOG_I("coop", "COOP NET: joining %s:%u", ip, unsigned(ntohs(addr.sin_port)));
+      g_join_name = ac4::strprintf("%s:%u", ip, unsigned(ntohs(addr.sin_port)));
+      LOG_I("coop", "COOP NET: joining %s", g_join_name.c_str());
     }
   }
   char sim_buf[32]{};
@@ -636,6 +739,22 @@ void shutdown() {
 bool active() { return g_transport_steam ? rt::game::coopsteam::active() : (g_sock != INVALID_SOCKET); }
 bool transport_steam() { return g_transport_steam && rt::game::coopsteam::active(); }
 std::string transport_status() { return g_transport_steam ? rt::game::coopsteam::status_label() : std::string(); }
+
+std::string link_problem() {
+  if (!active() || peer_present()) return {};
+  const uint32_t now = now_ms();
+  const uint8_t why = g_refused.load(std::memory_order_relaxed);
+  if (why != kRefusedNone && now - g_refused_ms.load(std::memory_order_relaxed) < 10000u) {
+    if (why == kRefusedVersion)
+      return ac4::strprintf("the partner runs another co-op version (v%u, here v%u) - install the same release",
+                            unsigned(g_refused_version.load(std::memory_order_relaxed)), unsigned(kVersion));
+    return "the session passwords differ - both must enter the same one";
+  }
+  const bool never = g_last_alive_ms.load(std::memory_order_relaxed) == 0;
+  if (!g_host && !g_transport_steam && never && now - g_started_ms.load(std::memory_order_relaxed) > 20000u)
+    return "no answer from " + g_join_name + " - check the address, firewall and password";
+  return {};
+}
 
 bool role_host() { return active() && g_host; }
 bool role_join() { return active() && !g_host; }
@@ -731,6 +850,8 @@ bool peer_present() {
   const uint32_t last = g_last_alive_ms.load(std::memory_order_relaxed);
   return last && now_ms() - last <= uint32_t(kPeerTimeout * 1000);
 }
+
+bool peer_ever_seen() { return g_last_alive_ms.load(std::memory_order_relaxed) != 0; }
 
 void set_local_transform(const float position[3], const float rotation[9], const float velocity[3], int mission_tag) {
   if (!active()) return;
@@ -856,7 +977,7 @@ bool peer_ap(float* ap, float* apmax) {
   std::lock_guard lk(g_mu);
   if (uint16_t(g_xform.mission_tag) != rt::game::coopsession::epoch()) return false;
   // A missing/freed body reads 0/0; only a real AC's AP pair (thousands of points) is authoritative.
-  if (g_xform.apmax < 1000.0f) return false;
+  if (!(g_xform.apmax >= 1000.0f) || !std::isfinite(g_xform.apmax) || !std::isfinite(g_xform.ap)) return false;
   if (ap) *ap = g_xform.ap;
   if (apmax) *apmax = g_xform.apmax;
   return true;
@@ -867,7 +988,7 @@ bool peer_pa(float* pa, float* pamax) {
   if (!rt::game::coopsession::linked_in_mission()) return false;
   std::lock_guard lk(g_mu);
   if (uint16_t(g_xform.mission_tag) != rt::game::coopsession::epoch()) return false;
-  if (g_xform.peer_pamax <= 1.0f || !std::isfinite(g_xform.peer_pa)) return false;
+  if (!(g_xform.peer_pamax > 1.0f) || !std::isfinite(g_xform.peer_pamax) || !std::isfinite(g_xform.peer_pa)) return false;
   if (pa) *pa = g_xform.peer_pa;
   if (pamax) *pamax = g_xform.peer_pamax;
   return true;
@@ -878,7 +999,7 @@ bool peer_en(float* en, float* enmax, bool* redline) {
   if (!rt::game::coopsession::linked_in_mission()) return false;
   std::lock_guard lk(g_mu);
   if (uint16_t(g_xform.mission_tag) != rt::game::coopsession::epoch()) return false;
-  if (g_xform.peer_enmax <= 10.0f || !std::isfinite(g_xform.peer_en)) return false;
+  if (!(g_xform.peer_enmax > 10.0f) || !std::isfinite(g_xform.peer_enmax) || !std::isfinite(g_xform.peer_en)) return false;
   if (en) *en = g_xform.peer_en;
   if (enmax) *enmax = g_xform.peer_enmax;
   if (redline) *redline = g_xform.peer_en_redline;

@@ -29,6 +29,13 @@ using Ctx = Context;
 
 namespace rt::game::coopsession {
 
+// This mod's release, 0.2.3 = 23. Sent in the lobby packet, so that two different ones are noticed even
+// when their packets still understand each other (coop_net.cpp kVersion is the wire format's number).
+constexpr uint16_t kModVersion = 23;
+// The mission overlay's version this build expects: the number in <overlay>\coop_overlay.txt, written by
+// tools\coop_patch.py (OVERLAY_VERSION there). Checked at startup (main.cpp).
+constexpr int kOverlayVersion = 2;
+
 enum Phase : uint8_t { kMenu = 0, kSortie = 1, kBarrier = 2, kPlaying = 3 };
 
 // The epoch of the mission this instance is in (0 = none / solo / not synced).
@@ -38,6 +45,14 @@ Phase phase();
 // True while both instances are inside the same mission epoch and past the load barrier: the
 // remote pad, transforms and snapshots are meaningful only then.
 bool linked_in_mission();
+
+// This sortie runs without the partner, as in the original game: decided at the load barrier.
+bool solo();
+// The game's own thread is held at the load barrier (rsx_core.cpp keeps the picture and the HUD alive).
+bool barrier_waiting();
+// A shared mission is running and the partner is not in it at the moment (connection lost, or they left).
+// Their AC stands there without anyone steering it.
+bool partner_missing();
 
 // From coop_net's receive loop: a lobby (4) or event (5) datagram's payload.
 void on_packet(uint8_t type, const uint8_t* payload, size_t len);
@@ -57,7 +72,8 @@ void note_scene_change(uint32_t cur, uint32_t next);
 // Clears per-mission Lua player-object pointers on sortie cleanup.
 void reset_mission_objects();
 // Called on Ac4SortieScene::Init: ensures host has a fresh epoch on Retry or New Game (m000).
-void note_scene_init();
+// `mission` is the mission number the scene was created with (-1 unknown).
+void note_scene_init(int mission);
 
 // Partner AC design exchange (7660 bytes from Ac4SortieScene+292 + 20 colour bytes at +7952 = 7680).
 constexpr size_t kAcDesignBytes = 7680;

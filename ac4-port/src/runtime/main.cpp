@@ -19,7 +19,9 @@
 #include "common/sfo.h"
 #include "runtime/bindings.h"
 #include "runtime/config.h"
+#include "runtime/film_trace.h"
 #include "runtime/game/coop_net.h"
+#include "runtime/game/coop_session.h"
 #include "runtime/gpu/d3d11_device.h"
 #include "runtime/gpu/display.h"
 #include "runtime/gpu/shader_warm.h"
@@ -46,6 +48,7 @@ Config& cfg() {
   return c;
 }
 void vdec_dump();
+double vdec_idle_seconds();
 std::string audio_report();  // cellAudio.cpp: output statistics since the last call
 void lv2_init();  // lv2 subsystems that need setup after memory/loader
 namespace lv2 {
@@ -80,6 +83,39 @@ void prune_runs(const fs::path& runs, unsigned keep) {
     ac4::guard_write(dirs[i]);
     fs::remove_all(dirs[i], ec);
   }
+}
+
+const fs::path kOverlayProbe = fs::path("PS3_GAME") / "USRDIR" / "bind" / "world" / "m010_event.000";
+
+// What is wrong with the co-op mission files in `dir` ("" nothing). Without them, or with another
+// version's, the two games would run different mission scripts and drift apart.
+std::string overlay_problem(const fs::path& dir) {
+  std::error_code ec;
+  if (dir.empty() || !fs::exists(dir / kOverlayProbe, ec))
+    return "The co-op mission files (overlay_coop) were not found.\nRun the co-op setup again to create them.";
+  int have = 0;
+  if (std::ifstream f(dir / "coop_overlay.txt"); f) f >> have;
+  if (have != game::coopsession::kOverlayVersion)
+    return ac4::strprintf("The co-op mission files are version %d, this game needs version %d.\nRun the co-op setup again to renew them.",
+                          have, game::coopsession::kOverlayVersion);
+  return {};
+}
+
+// Co-op was asked for and cannot work. Starting anyway without a word would leave the player waiting for
+// a partner who can never arrive, so they are told why and choose. False: end the program.
+bool play_without_coop(const std::string& why, bool hidden) {
+  LOG_E("coop", "COOP: co-op cannot start: %s", why.c_str());
+  log_flush();
+  game::coopnet::shutdown();
+  if (hidden) {
+    std::fprintf(stderr, "co-op cannot start: %s\n", why.c_str());
+    return false;
+  }
+  const std::string text = "Co-op cannot start.\n\n" + why + "\n\nPlay without co-op?";
+  if (MessageBoxA(nullptr, text.c_str(), "Armored Core 4 co-op", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) != IDYES)
+    return false;
+  SetEnvironmentVariableA("AC4_COOP", "0");  // no second AC either
+  return true;
 }
 
 }  // namespace
@@ -157,10 +193,13 @@ int main(int argc, char** argv) {
     c.window_h = d.height;
   }
   std::string level = "info";
+  bool coop_flag = false;  // a --coop-* argument, also one with nothing usable behind it
   [[maybe_unused]] bool pad_selftest = false;  // --pad-selftest (developer builds)
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+    if (a == "--coop-host" || a == "--coop-join" || a == "--coop-steam-host" || a == "--coop-steam-join" || a == "+connect_lobby")
+      coop_flag = true;
     if (a == "--data" || a == "--user" || a == "--settings" || a == "--keep-runs") next();  // read above
     else if (a == "--safe-mode") continue;  // read above
     else if (a == "--disc") c.disc_root = next();
@@ -227,22 +266,33 @@ int main(int argc, char** argv) {
         root.parent_path() / "payload" / "overlay_coop",
         fs::path(c.data_dir).parent_path() / "payload" / "overlay_coop",
     };
-    const fs::path probe = fs::path("PS3_GAME") / "USRDIR" / "bind" / "world" / "m010_event.000";
     for (const auto& cand : candidates) {
       std::error_code ec;
-      if (fs::exists(cand / probe, ec)) {
+      if (fs::exists(cand / kOverlayProbe, ec)) {
         c.test_overlay = fs::weakly_canonical(cand, ec).string();
         LOG_I("coop", "COOP: auto-detected mission overlay at %s", c.test_overlay.c_str());
         break;
       }
     }
-    if (c.test_overlay.empty())
-      LOG_W("coop", "COOP: mission overlay (overlay_coop) not found; pass --test-overlay <dir> for mission script sync");
+  }
+  if (coop_flag || game::coopnet::wanted()) {
+    std::string why;
+    if (!game::coopnet::active()) {
+      why = game::coopnet::init_error();
+      if (why.empty()) why = "no host address was given";
+    } else {
+      why = overlay_problem(c.test_overlay);
+    }
+    if (!why.empty()) {
+      if (!play_without_coop(why, c.hidden_window)) return 3;
+      c.test_overlay.clear();
+    }
   }
   ac4::add_protected_root(c.disc_root);
   log_set_level(level == "trace" ? Level::Trace : level == "debug" ? Level::Debug : Level::Info);
   LOG_I("main", "Armored Core 4 PC port %s", AC4_VERSION);
   LOG_I("main", "run dir %s", c.run_dir.c_str());
+  filmtrace::init();
   if (c.affinity) {  // --affinity MASK (hex): fewer logical CPUs, to estimate smaller machines
     if (SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(c.affinity)))
       LOG_I("main", "--affinity: limited to logical CPUs 0x%llx (%d of them)", c.affinity, __builtin_popcountll(c.affinity));
@@ -356,8 +406,20 @@ int main(int argc, char** argv) {
   std::thread([&] {
     u64 last_flips = 0;
     double last_fps_at = 0;
+    bool film_stall_logged = false;
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      if (!film_stall_logged && vdec_idle_seconds() > 8) {
+        film_stall_logged = true;
+        LOG_W("main", "a film has stood still for 8 s; what every thread is waiting for:");
+        thread_dump();
+        lwmutex_dump();
+        lv2::sync_dump();
+        lv2::spu_dump();
+        vdec_dump();
+        filmtrace::dump((fs::path(cfg().run_dir) / "film_trace.txt").string());
+        log_flush();
+      }
       double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (now - last_fps_at >= 5) {  // displayed frame rate, for performance tracking
         u64 f = rsx::flips();

@@ -61,6 +61,7 @@
 
 # Co-op: damage and AI-enable seams (research\27_DAMAGE_AND_FREEZE.md; game/coop_hooks.cpp)
 0x00a53900 hp_set               # HP/AP setter: *(+0x2a4)=f1, then the owner is notified; the only object-field HP write
+0x00a5091c apply_damage         # Actor::ApplyDamage(entity, DamageMsg*, flag): every hit on an AC or enemy. Join: only the host decides a death; the AC of a partner who is away takes no damage (coop_hooks.cpp)
 0x00a5a054 enable_move          # SetEnableMove(self, value): *(*(self+0xa0)+320)=value (the mission scripts' move switch)
 0x00a5a084 enable_attack        # SetEnableAttack(self, value): command 25 on *(self+0xa0) (the mission scripts' attack switch)
 0x00a569f0 hp_update             # the AC per-frame HP/PA update: the second (and only other) object-field HP writer
@@ -85,3 +86,13 @@
 0x00b0e718 player_immortal
 0x00b0e4d8 player_result
 0x0068f860 radar_blip_update        # RadarBlipEntry::Update(entry, ctx, dt): keep co-op partner AC2 persistently visible on radar even when stationary (coop_hooks.cpp)
+
+# Thread timing the game takes for granted (game/race_hooks.cpp)
+0x00d42f98 save_job_run         # the body of every save-data job (r3 the thread's object, +68 the job), on its own thread
+0x0030a33c stream_ctor          # a sound stream (vtable 0x10119a08; +32 its lock)
+0x0030a42c stream_ctor_b        #   (twin)
+0x0030a744 stream_dtor          # its destructor
+0x0030a96c stream_dtor_b        #   (twin, frees the memory too)
+0x003095b8 stream_more_data     # MultiStream's callback (r4 the stream, r5 1: more data, 2/4: closed), from MagicOrchestra's thread
+0x00d0e638 mixer_start          # cellSurMixerStart: asks for the audio events of the mixer thread's queue
+0x0030985c stream_file_read     # the streaming thread's callback (r4 event, r5 the stream): a part of the file is there

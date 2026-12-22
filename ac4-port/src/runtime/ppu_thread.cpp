@@ -12,6 +12,8 @@
 #include "runtime/game/frame_policy.h"
 #include "runtime/hle.h"
 #include "runtime/input.h"
+#include "runtime/config.h"
+#include "runtime/film_trace.h"
 #include "runtime/log.h"
 #include "runtime/memory.h"
 
@@ -294,6 +296,7 @@ void start_main_thread(u32 entry_opd, u32 stack_size, s32 prio, u32 tls_vaddr, u
 void process_exit(s32 status) {
   g_exiting = true;
   LOG_I("process", "guest process exit (status %d)", status);
+  filmtrace::dump(cfg().run_dir + "/film_trace.txt");
   log_flush();
   ExitProcess(UINT(status));
 }

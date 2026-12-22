@@ -30,9 +30,12 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "ppu/ppu_recomp.h"
 #include "runtime/game/coop_body.h"
@@ -76,11 +79,14 @@ constexpr u32 kColourAt = 176;
 // Builder / container offsets that the Build writes (ppu_gen_118.cpp:17516-17619).
 constexpr u32 kBuilderContainer = 64;  // the container the slot-8 call returns
 constexpr u32 kBuilderPreA = 72;       // destroyed before container in f_00b0d058
+constexpr u32 kBuilderManager = 76;    // this build's mission-event manager (runs a copy of the mission script)
 constexpr u32 kBuilderBody = 80;       // the AC body f_00b0bb80 returns
 constexpr u32 kBuilderAux = 84;        // the 300-byte object the Build allocates afterwards
 constexpr u32 kBuilderPreB = 120;      // destroyed before container in f_00b0d058
 constexpr u32 kContainerOwner = 196;   // r3 of vs's body creator (f_00a6e120)
 constexpr u32 kContainerList = 200;    // the list f_00b12634 appends a body to
+constexpr u32 kContainerManager = 252;  // the mission-event manager that hears the container's events
+constexpr u32 kFactoryManager = 100;    // r32(container+200)+100: the one that hears deaths and destroyed groups
 constexpr u32 kSecondPlayerId = 1001;  // the second body's entity id (the first keeps 1000)
 
 std::atomic<u32> g_scene{0};
@@ -100,6 +106,91 @@ constexpr u32 kAcSchematicBytes = 7660;
 constexpr u32 kP2NameOffset = 0x1f00;
 
 bool call_vdtor(ppu::Ctx& ctx, u32 obj);
+
+// Diagnostic (AC4_COOP_POINTER_SCAN=1): which words of guest memory pointed into an object of the first
+// builder before the second build and into one of the second builder after it. The game has one player per
+// mission, so whatever holds "the" manager, "the" body ... of a mission is taken over by the second build.
+struct PointerScan {
+  std::vector<std::pair<u32, u32>> held;  // address, value
+  std::vector<std::pair<u32, u32>> ranges1;
+};
+constexpr u32 kScanSpan = 352;
+bool pointer_scan_on() {
+  static const bool on = [] {
+    char b[4] = {};
+    return GetEnvironmentVariableA("AC4_COOP_POINTER_SCAN", b, sizeof b) && b[0] == '1';
+  }();
+  return on;
+}
+std::vector<std::pair<u32, u32>> builder_objects(u32 builder) {
+  std::vector<std::pair<u32, u32>> out{{0u, builder}};
+  for (u32 at = 64; at < 132; at += 4) {
+    const u32 v = rt::vm::committed(builder + at, 4) ? r32(builder + at) : 0;
+    if (at != kBuilderContainer && at != 116 && v >= 0x10000000u && rt::vm::committed(v, 16)) out.push_back({at, v});
+  }
+  return out;
+}
+void scan_words(const std::function<void(u32, u32)>& fn) {
+  for (rt::vm::Area a : {rt::vm::Area::Main, rt::vm::Area::User64k, rt::vm::Area::User1m, rt::vm::Area::Mmapper})
+    rt::vm::for_each_block(a, [&](u32 begin, u32 size) {
+      for (u32 at = begin; at + 4 <= begin + size; at += 4) {
+        if ((at & 0xfffu) == 0 && !rt::vm::committed(at, 4)) {
+          at += 0xffcu;
+          continue;
+        }
+        fn(at, r32(at));
+      }
+    });
+}
+void pointer_scan_before(PointerScan& s, u32 builder1) {
+  s.ranges1 = builder_objects(builder1);
+  scan_words([&](u32 at, u32 v) {
+    for (const auto& r : s.ranges1)
+      if (v >= r.second && v < r.second + kScanSpan) {
+        s.held.push_back({at, v});
+        break;
+      }
+  });
+}
+void pointer_scan_after(const PointerScan& s, u32 builder1, u32 builder2) {
+  const auto r2 = builder_objects(builder2);
+  LOG_I("coop", "COOP SCAN builder1 0x%08x builder2 0x%08x container 0x%08x factory 0x%08x: %zu pointer(s) before", builder1, builder2,
+        r32(builder1 + kBuilderContainer), r32(r32(builder1 + kBuilderContainer) + kContainerList), s.held.size());
+  for (const auto& h : s.held) {
+    const u32 now = rt::vm::committed(h.first, 4) ? r32(h.first) : 0;
+    if (now == h.second) continue;
+    std::string from = "?", to = "?";
+    for (const auto& r : s.ranges1)
+      if (h.second >= r.second && h.second < r.second + kScanSpan) from = ac4::strprintf("b1+%u:+%u", r.first, h.second - r.second);
+    for (const auto& r : r2)
+      if (now >= r.second && now < r.second + kScanSpan) to = ac4::strprintf("b2+%u:+%u", r.first, now - r.second);
+    LOG_I("coop", "COOP SCAN [0x%08x] 0x%08x (%s) -> 0x%08x (%s) in %s", h.first, h.second, from.c_str(), now, to.c_str(),
+          rt::vm::describe(h.first).c_str());
+  }
+}
+
+// The game sends what happens in the mission to one event manager: deaths and destroyed groups through
+// the entity factory's pointer, messages from the objects' own scripts through the container's. The
+// second build's manager had taken both over, but the game only runs the first builder each frame, so only
+// the first manager's timers and message ends work: a script chain that started with a death ("show a
+// message, then go on when it ended") stopped halfway on the host. The first manager gets them back, as
+// in the original game; its script copy watches the second player itself (tools/coop_patch.py).
+void restore_first_manager(u32 builder1, u32 builder2) {
+  if (!rt::vm::committed(builder1 + kBuilderManager, 4) || !rt::vm::committed(builder2 + kBuilderManager, 4)) return;
+  const u32 m1 = r32(builder1 + kBuilderManager), m2 = r32(builder2 + kBuilderManager);
+  const u32 container = r32(builder1 + kBuilderContainer);
+  if (!m1 || !m2 || m1 == m2 || !rt::vm::committed(container + kContainerManager, 4)) return;
+  const u32 factory = r32(container + kContainerList);
+  int n = 0;
+  if (r32(container + kContainerManager) == m2) w32(container + kContainerManager, m1), ++n;
+  if (factory && rt::vm::committed(factory + kFactoryManager, 4) && r32(factory + kFactoryManager) == m2)
+    w32(factory + kFactoryManager, m1), ++n;
+  if (n == 2)
+    LOG_I("coop", "COOP: mission events go to the first manager 0x%08x again (second 0x%08x)", m1, m2);
+  else
+    LOG_E("coop", "COOP: mission event pointers not as expected (container 0x%08x factory 0x%08x managers 0x%08x 0x%08x, %d restored)",
+          container, factory, m1, m2, n);
+}
 
 // Loads the partner's 7660-byte AC schematic into scene+7980 under the name "ac_1" (same sequence
 // as Ac4SortieScene::LoadThread and VsSortieScene::LoadThread). Returns the guest pointer to "ac_1"
@@ -469,8 +560,7 @@ void hook_ac_scene_init(Ctx& ctx, void (*orig)(Ctx&)) {
       }
       rt::game::coop_body_reset();
       rt::game::coop_entities_reset();
-      rt::game::coopsession::note_scene_init();
-      if (rt::vm::committed(scene + 7976, 4)) rt::game::coopsession::note_mission_number(int(r32(scene + 7976)));
+      rt::game::coopsession::note_scene_init(rt::vm::committed(scene + 7976, 4) ? int(r32(scene + 7976)) : -1);
       if (rt::vm::committed(scene + kSceneAcDesign, rt::game::coopsession::kAcDesignBytes)) {
         uint8_t local_design[rt::game::coopsession::kAcDesignBytes];
         for (size_t i = 0; i < sizeof(local_design); ++i)
@@ -547,6 +637,7 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
   // Nothing simulates before both players are ready (research\28): the sortie waits here, in its
   // load, until the partner has reached the same point of the same mission epoch.
   if (!rt::game::coop_p2_building()) rt::game::coopsession::load_barrier();
+  const bool solo = rt::game::coopsession::solo();  // no partner in this mission: the game's own player only
   const u32 sp = u32(ctx.r[1]);
   u64 save[11];  // r0..r10 (r0 unused, r1 the caller's frame)
   for (int i = 0; i <= 10; ++i) save[i] = ctx.r[i];
@@ -568,7 +659,7 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
       std::lock_guard lk(g_mu);
       already_done = g_second_done;
     }
-    if (!no_p2 && !already_done && pre_scene && pre_toc && have_peer_design) {
+    if (!no_p2 && !solo && !already_done && pre_scene && pre_toc && have_peer_design) {
       p2_ac_name = load_partner_ac_resources(ctx, pre_scene, pre_toc, sp, peer_design);
       for (int i = 1; i <= 10; ++i) ctx.r[i] = save[i];
       w64(sp + 112, arg112);
@@ -588,6 +679,7 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
     return;
   }
   ctx.r[3] = result1;  // the caller keeps the first result whatever happens next
+  if (solo) return;
 
   const u32 scene = g_scene.load(std::memory_order_relaxed), toc = g_scene_toc.load(std::memory_order_relaxed);
   if (!scene || !toc) {
@@ -682,9 +774,13 @@ void hook_ac_build(Ctx& ctx, void (*orig)(Ctx&)) {
   w64(sp + 112, p2_ac_name ? u64(p2_ac_name) : arg112);
   w64(sp + 120, arg120);
   ctx.lr = kBuildReturn;
+  PointerScan scan;
+  if (pointer_scan_on()) pointer_scan_before(scan, builder1);
   g_p2_building.store(true, std::memory_order_relaxed);
   orig(ctx);
   g_p2_building.store(false, std::memory_order_relaxed);
+  if (pointer_scan_on()) pointer_scan_after(scan, builder1, builder2);
+  restore_first_manager(builder1, builder2);
   if (swapped_slot0) w32(binder + kBinderDesignMap + 4, saved_slot0_design);
   const u32 result2 = u32(ctx.r[3]);
   log_builder("BUILD#2", builder2, result2);
@@ -753,15 +849,15 @@ void hook_ac_scene_cleanup(Ctx& ctx, void (*orig)(Ctx&)) {
   orig(ctx);
   if (b2 && rt::vm::committed(b2, 240)) {
     const bool ok = call_vdtor(ctx, b2);
-    if (current) {
-      g_container1.store(0, std::memory_order_relaxed);
-      g_p2_operator.store(0, std::memory_order_relaxed);
-      rt::game::coop_body_reset();
-      rt::game::coop_entities_reset();
-      rt::game::coopsession::reset_mission_objects();
-    }
     LOG_I("coop", "COOP: builder2 0x%08x destroyed on scene cleanup (scene 0x%08x%s, ok=%d)", b2, scene,
           current ? "" : ", not the current one", ok ? 1 : 0);
+  }
+  if (rt::game::coop_on() && scene && current) {
+    g_container1.store(0, std::memory_order_relaxed);
+    g_p2_operator.store(0, std::memory_order_relaxed);
+    rt::game::coop_body_reset();
+    rt::game::coop_entities_reset();
+    rt::game::coopsession::reset_mission_objects();
   }
 }
 

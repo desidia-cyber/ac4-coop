@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "runtime/film_trace.h"
 #include "runtime/hle.h"
 #include "runtime/log.h"
 #include "runtime/lv2/sync.h"
@@ -80,6 +81,7 @@ void write_out_intr_mbox(Thread& t, u32 value) {
               : CELL_ENOTCONN;
     LOG_D("spu", "SPU %s: %s port %u (0x%06x, 0x%08x) -> queue 0x%x: 0x%x", t.name.c_str(), code < 64 ? "send_event" : "throw_event",
           spup, value & 0x00ffffff, data, q, u32(r));
+    if (t.name.find("libsail") != std::string::npos) filmtrace::note(code < 64 ? "spu send_event" : "spu throw_event", q, u64(spup) << 32 | (value & 0xffffff), data, u32(r));
     if (code < 64) respond(t, {u32(r)});
     else if (r != CELL_OK) LOG_W("spu", "SPU %s: throw_event on port %u failed (0x%x)", t.name.c_str(), spup, u32(r));
     return;

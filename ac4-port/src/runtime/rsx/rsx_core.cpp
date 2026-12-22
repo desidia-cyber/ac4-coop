@@ -4,12 +4,14 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "runtime/config.h"
+#include "runtime/game/coop_session.h"
 #include "runtime/gpu/display.h"
 #include "runtime/hle.h"
 #include "runtime/lv2/lv2.h"
@@ -272,6 +274,23 @@ u64 vblank_count() { return g_vblank.load(); }
 // most one new frame per refresh, and the RSX's rendering time kept the game far below that rate.
 // Without a model of rendering time, a second flip within the same refresh period waits for the
 // next vblank (otherwise the game would run its loop several times per displayed frame).
+int g_shown_buffer = -1;  // the display buffer of the last flip (-1: none yet; FIFO thread only)
+
+// The co-op load barrier holds the game's own thread, so nothing flips while it waits: show the last
+// frame again a few times a second, or the window would freeze without a word about what it waits for.
+void show_again_while_held() {
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (g_shown_buffer < 0 || !game::coopsession::barrier_waiting() || now - last < std::chrono::milliseconds(100)) return;
+  last = now;
+  DisplayBuffer b;
+  {
+    std::lock_guard lk(g_db_mu);
+    b = g_display[g_shown_buffer];
+  }
+  present_buffer(u32(g_shown_buffer), b);
+}
+
 void do_flip(u32 id) {
   if (g_flip_mode.load() == 1 || g_flip_vblank == g_vblank.load()) {
     std::unique_lock lk(g_vb_mu);
@@ -285,6 +304,7 @@ void do_flip(u32 id) {
     b = g_display[id & 7];
   }
   present_buffer(id & 7, b);
+  g_shown_buffer = id & 7;
   bump(g.flips);
   g_last_flip_time = lv2::system_time_us();
   g_flip_status = 0;  // CELL_GCM_DISPLAY_FLIP_STATUS_DONE
@@ -373,6 +393,7 @@ void fifo_thread() {
         _mm_pause();
       } else {
         renderer_idle();
+        if (idle > 256) show_again_while_held();
         lv2::sleep_us(idle < 2000 ? 20 : 200);
       }
       continue;

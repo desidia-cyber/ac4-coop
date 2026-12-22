@@ -1,7 +1,7 @@
 # Instruction rewrites applied by ac4-recomp (emit --patches; BLUS30027, disc 01.01).
 # No game bytes here: a rule names a function and an instruction pattern, and the recompiler
 # checks the number of matches (a different count stops the build: another game version).
-# Format: imm <function entry> addis|lis <old immediate> <new immediate> <count>   # comment
+# Format: imm <function entry> addis|lis|li <old immediate> <new immediate> <count>   # comment
 #
 # Draw-data arenas (docs/GAME_NOTES.md "Draw-data arenas"): two per-frame arenas of 0x30000
 # 16-byte units with the unit counter and five more fields right after the data (+0x300000);
@@ -33,3 +33,11 @@ imm 0x0095c69c addis 0x30 0x200 1     # arena: allocate and copy (called through
 imm 0x0095c828 addis 0x30 0x200 1     # arena: reset
 imm 0x0095c848 addis 0x30 0x200 1     # arena: allocate (0x8eb6e4)
 imm 0x0095c888 addis 0x30 0x200 1     # arena: allocate (through a stub from 0x5eb56c)
+
+# Sound mixer (Sony's surmixer, linked into the game), start of a block: it takes the lock of the
+# channel strip's thread for 100 us at most, and goes on without it: writes the block's number and
+# signals. A PC may stop that thread right between its look at the number and its wait, which keeps the
+# lock for longer: the signal then reaches nobody, both threads wait for each other for good, and with the
+# mixer stop the game's sound effects and every film (their clock is the sound). 0: wait for the lock; the
+# strip's thread never holds it across anything but that wait, which gives it up.
+imm 0x00d145d8 li 0x64 0x0 1

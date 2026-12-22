@@ -27,6 +27,13 @@ void shutdown();
 bool active();
 bool transport_steam();
 std::string transport_status();
+// The environment asks for a link (whether or not it could be opened).
+bool wanted();
+// Why a requested link could not be opened, for the player; empty when it was, or none was asked for.
+const std::string& init_error();
+// What keeps the partner from connecting, as far as this side can tell (another version, another
+// password, no answer); empty while connected or when nothing is known to be wrong.
+std::string link_problem();
 
 // The state received from the peer for gamepad port 1. False when the link is not configured or no
 // packet has arrived for 1 s (the caller then reports the port as unconnected/neutral).
@@ -48,6 +55,8 @@ void send_raw(uint8_t type, const void* payload, size_t len);
 bool remote_pad(PadState* out, bool deliver);
 // True while a peer is considered present (any packet within the last 5 seconds).
 bool peer_present();
+// A partner has been connected at some time since the game was started.
+bool peer_ever_seen();
 
 // The transform of the LOCAL player's AC (the values sent as type 2). Called once per frame by the
 // pad/transform path; the send itself happens every 6th frame.

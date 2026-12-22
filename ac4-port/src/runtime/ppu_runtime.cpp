@@ -8,6 +8,7 @@
 
 #include "common/file.h"
 #include "runtime/config.h"
+#include "runtime/film_trace.h"
 #include "runtime/log.h"
 #include "runtime/memory.h"
 #include "runtime/ppu_thread.h"
@@ -341,7 +342,9 @@ void icall(Ctx& ctx, u32 target) {
             (unsigned long long)ctx.lr);
     {
       CallScope scope(imp->name.c_str(), ctx);
+      rt::filmtrace::call(imp->name.c_str(), ctx, false);
       imp->fn(ctx);
+      rt::filmtrace::call(imp->name.c_str(), ctx, true);
     }
     if (hle::g_trace) LOG_I("hle", "  %s -> 0x%llx", imp->name.c_str(), (unsigned long long)ctx.r[3]);
     return;
@@ -371,7 +374,9 @@ void syscall(Ctx& ctx) {
           (unsigned long long)ctx.r[5], (unsigned long long)ctx.r[6], ctx.cia);
   {
     CallScope scope(e->name, ctx);
+    rt::filmtrace::call(e->name, ctx, false);
     e->fn(ctx);
+    rt::filmtrace::call(e->name, ctx, true);
   }
   if (hle::g_trace) LOG_I("sys", "  %s -> 0x%llx", e->name, (unsigned long long)ctx.r[3]);
 }

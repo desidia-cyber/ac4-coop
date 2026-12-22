@@ -180,7 +180,11 @@ std::atomic<bool> g_peer_changed{false};
 
 bool g_auto_join = false;
 bool g_join_in_flight = false;
-bool g_lobby_created_handled = false;
+bool g_create_in_flight = false;
+uint64_t g_wanted_lobby = 0;     // join: the lobby the player asked for (or was invited to), until it is gone
+uint64_t g_lobby_call_ms = 0;    // when the last CreateLobby / JoinLobby was made
+uint64_t g_lobby_retry_ms = 0;   // not again before this time
+constexpr uint64_t kLobbyRetryMs = 5000, kLobbyCallTimeoutMs = 20000;
 uint64_t g_last_friend_scan_ms = 0;
 std::vector<uint64_t> g_skipped_lobbies;  // friends' Spacewar lobbies found not to be this game
 std::string g_last_error;
@@ -319,6 +323,7 @@ void begin_join_lobby(uint64_t lid) {
     set_peer(0);
   }
   g_join_in_flight = true;
+  g_lobby_call_ms = GetTickCount64();
   LOG_I("coop", "COOP STEAM: joining lobby %llu...", (unsigned long long)lid);
   g_api.MM_JoinLobby(g_mm, lid);
 }
@@ -345,18 +350,48 @@ void scan_friends_for_lobby() {
   }
 }
 
+void create_lobby() {
+  g_create_in_flight = true;
+  g_lobby_call_ms = GetTickCount64();
+  LOG_I("coop", "COOP STEAM: creating friends-only 2-player lobby...");
+  g_api.MM_CreateLobby(g_mm, kLobbyTypeFriendsOnly, 2);
+}
+
+// A CreateLobby or JoinLobby that did not work: said in the title bar, and tried again after a while
+// (pump). Steam answers with an error for a moment after it went offline and back, for example.
+void lobby_call_failed(const std::string& what) {
+  g_create_in_flight = g_join_in_flight = false;
+  g_lobby_retry_ms = GetTickCount64() + kLobbyRetryMs;
+  std::lock_guard lk(g_mu);
+  g_last_error = what;
+  LOG_E("coop", "COOP STEAM: %s", what.c_str());
+}
+
+void retry_lobby() {
+  if (g_lobby_id.load(std::memory_order_relaxed)) return;
+  const uint64_t now = GetTickCount64();
+  if ((g_create_in_flight || g_join_in_flight) && now - g_lobby_call_ms > kLobbyCallTimeoutMs)
+    lobby_call_failed("Steam did not answer");
+  if (g_create_in_flight || g_join_in_flight || now < g_lobby_retry_ms) return;
+  if (g_host.load())
+    create_lobby();
+  else if (g_wanted_lobby)
+    begin_join_lobby(g_wanted_lobby);
+}
+
 void on_lobby_created(const LobbyCreated_t* ev) {
-  if (!ev) return;
+  if (!ev || !g_host.load()) return;
   // On real Steam, LobbyCreated arrives both as the CreateLobby API call result (703)
   // and as a broadcast callback (513). Handle idempotently.
-  if (g_lobby_created_handled) return;
-  g_lobby_created_handled = true;
-
+  if (g_lobby_id.load(std::memory_order_relaxed)) return;
   if (ev->result != kEResultOK || ev->lobby == 0) {
-    std::lock_guard lk(g_mu);
-    g_last_error = "Steam CreateLobby failed (result " + std::to_string(ev->result) + ")";
-    LOG_E("coop", "COOP STEAM: %s", g_last_error.c_str());
+    if (g_create_in_flight) lobby_call_failed("Steam CreateLobby failed (result " + std::to_string(ev->result) + ")");
     return;
+  }
+  g_create_in_flight = false;
+  {
+    std::lock_guard lk(g_mu);
+    g_last_error.clear();
   }
 
   g_lobby_id.store(ev->lobby, std::memory_order_relaxed);
@@ -381,21 +416,23 @@ void on_lobby_created(const LobbyCreated_t* ev) {
 }
 
 void on_lobby_enter(const LobbyEnter_t* ev) {
-  if (!ev) return;
-  g_join_in_flight = false;
+  if (!ev || g_host.load()) return;  // the host enters its own lobby
   if (ev->response != kChatEnterSuccess || ev->lobby == 0) {
-    std::lock_guard lk(g_mu);
-    g_last_error = "Steam JoinLobby failed (response " + std::to_string(ev->response) + ")";
-    LOG_E("coop", "COOP STEAM: %s", g_last_error.c_str());
+    // 2: the lobby does not exist (any more), 4: it is full
+    if (g_join_in_flight)
+      lobby_call_failed(ev->response == 2   ? std::string("that Steam lobby does not exist any more")
+                        : ev->response == 4 ? std::string("that Steam lobby is full")
+                                            : "Steam JoinLobby failed (response " + std::to_string(ev->response) + ")");
     return;
   }
-  if (g_host.load()) return;
+  g_join_in_flight = false;
 
   const char* tag = g_api.MM_GetLobbyData(g_mm, ev->lobby, "ac4coop");
   if (!tag || std::strcmp(tag, "1") != 0) {
     LOG_W("coop", "COOP STEAM: lobby %llu is not an AC4 co-op game (ac4coop='%s'); leaving",
           (unsigned long long)ev->lobby, tag ? tag : "");
     g_skipped_lobbies.push_back(ev->lobby);
+    if (g_wanted_lobby == ev->lobby) g_wanted_lobby = 0;
     g_api.MM_LeaveLobby(g_mm, ev->lobby);
     if (!g_auto_join) {
       std::lock_guard lk(g_mu);
@@ -437,9 +474,13 @@ void on_lobby_chat_update(const LobbyChatUpdate_t* ev) {
       close_peer_session(ev->user_changed);
       set_peer(0);
       if (!g_host.load()) {
-        // Host left the lobby; leave too so auto-join / invite can reconnect cleanly.
+        // Host left the lobby; leave too so auto-join / invite can reconnect cleanly. A host who starts
+        // the game again makes a new lobby, so from now on friends' lobbies are looked through, also
+        // when this one had been joined by its number.
         g_api.MM_LeaveLobby(g_mm, ev->lobby);
         g_lobby_id.store(0, std::memory_order_relaxed);
+        g_wanted_lobby = 0;
+        g_auto_join = true;
       }
     }
   }
@@ -467,6 +508,7 @@ void handle_callback(int32_t cb_id, const uint8_t* param, int32_t param_size) {
         const auto* ev = reinterpret_cast<const GameLobbyJoinRequested_t*>(param);
         LOG_I("coop", "COOP STEAM: invite accepted for lobby %llu from friend %llu",
               (unsigned long long)ev->lobby, (unsigned long long)ev->friend_id);
+        g_wanted_lobby = ev->lobby;
         begin_join_lobby(ev->lobby);
       }
       break;
@@ -476,7 +518,10 @@ void handle_callback(int32_t cb_id, const uint8_t* param, int32_t param_size) {
         const uint64_t lid = parse_connect_lobby(ev->connect);
         LOG_I("coop", "COOP STEAM: rich presence join from %llu ('%s' -> lobby %llu)",
               (unsigned long long)ev->friend_id, ev->connect, (unsigned long long)lid);
-        if (lid) begin_join_lobby(lid);
+        if (lid) {
+          g_wanted_lobby = lid;
+          begin_join_lobby(lid);
+        }
       }
       break;
     case kCbSessionRequest:
@@ -532,6 +577,10 @@ void run_callbacks() {
                                                   done->callback, &failed) &&
             !failed) {
           handle_callback(done->callback, buf.data(), int32_t(done->param_size));
+        } else if (done->callback == kCbLobbyCreated && g_create_in_flight) {
+          lobby_call_failed("Steam CreateLobby failed");
+        } else if (done->callback == kCbLobbyEnter && g_join_in_flight) {
+          lobby_call_failed("Steam JoinLobby failed");
         }
       }
     } else {
@@ -563,7 +612,7 @@ bool init(bool host, uint64_t join_lobby_id) {
   g_api.dll = load_steam_dll(&dll_path);
   if (!g_api.dll) {
     std::lock_guard lk(g_mu);
-    g_last_error = "steam_api64.dll not found — run tools\\install_steam_api.ps1 to obtain it from Steamworks.NET";
+    g_last_error = "steam_api64.dll was not found. Run tools\\install_steam_api.ps1 to get it.";
     LOG_E("coop", "COOP STEAM: %s", g_last_error.c_str());
     return false;
   }
@@ -624,7 +673,7 @@ bool init(bool host, uint64_t join_lobby_id) {
   if (!missing.empty()) {
     std::lock_guard lk(g_mu);
     g_last_error = "steam_api64.dll is too old or incompatible (missing exports: " + missing +
-                   ") — run tools\\install_steam_api.ps1";
+                   "). Run tools\\install_steam_api.ps1 again.";
     LOG_E("coop", "COOP STEAM: %s", g_last_error.c_str());
     FreeLibrary(g_api.dll);
     g_api = SteamApi{};
@@ -636,7 +685,7 @@ bool init(bool host, uint64_t join_lobby_id) {
   if (rc != 0) {
     std::lock_guard lk(g_mu);
     if (rc == 2) {
-      g_last_error = "Steam is not running — start Steam and log in first";
+      g_last_error = "Steam is not running. Start Steam and log in first.";
     } else {
       g_last_error = "SteamAPI_InitFlat failed (" + std::to_string(rc) + "): " + err_msg;
     }
@@ -676,8 +725,10 @@ bool init(bool host, uint64_t join_lobby_id) {
   g_host.store(host, std::memory_order_relaxed);
   g_lobby_id.store(0, std::memory_order_relaxed);
   g_peer_id.store(0, std::memory_order_relaxed);
-  g_lobby_created_handled = false;
+  g_create_in_flight = false;
   g_join_in_flight = false;
+  g_wanted_lobby = host ? 0 : join_lobby_id;
+  g_lobby_retry_ms = 0;
   g_last_friend_scan_ms = 0;
   g_skipped_lobbies.clear();
   g_auto_join = (!host && join_lobby_id == 0);
@@ -687,8 +738,7 @@ bool init(bool host, uint64_t join_lobby_id) {
         dll_path.c_str(), persona ? persona : "", (unsigned long long)self_id, host ? "HOST" : "JOIN");
 
   if (host) {
-    LOG_I("coop", "COOP STEAM: creating friends-only 2-player lobby...");
-    g_api.MM_CreateLobby(g_mm, kLobbyTypeFriendsOnly, 2);
+    create_lobby();
   } else if (join_lobby_id != 0) {
     begin_join_lobby(join_lobby_id);
   } else {
@@ -745,6 +795,7 @@ bool send(const void* data, size_t len) {
 void pump(const std::function<void(uint64_t sender_steam_id, const uint8_t* data, size_t len)>& on_datagram) {
   if (!active() || !g_net) return;
   run_callbacks();
+  retry_lobby();
   if (g_auto_join && g_lobby_id.load(std::memory_order_relaxed) == 0) {
     scan_friends_for_lobby();
   }

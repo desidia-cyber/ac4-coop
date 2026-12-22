@@ -59,12 +59,15 @@ std::string g_req_path;
 std::string g_meter_path;
 std::mutex g_mu;
 std::vector<std::pair<u32, bool>> g_watch;  // (address, is_float)
+bool g_watch_env = false;  // AC4_COOP_WATCH is set
 double g_last_req = -1e9;
 double g_last_walk = -1e9;
 
 u8* mem() { return ppu::mem(); }
 inline bool in_vt(u32 v) { return v >= kVtLo && v < kVtHi; }
 inline bool looks_pointer(u32 v) { return v >= 0x00010000u && v < 0x40000000u && (v & 3) == 0; }
+
+bool instrument_on();
 
 void env_init() {
   static std::once_flag once;
@@ -85,8 +88,8 @@ void env_init() {
     // (coop_watch.cpp) also needs the walk.
     char watch[16]{};
     n = GetEnvironmentVariableA("AC4_COOP_WATCH", watch, sizeof watch);
-    g_on = !g_req_path.empty() || g_ents.load() || !g_meter_path.empty() || (n > 0 && n < sizeof watch) ||
-           rt::game::coopnet::active();
+    g_watch_env = n > 0 && n < sizeof watch;
+    g_on = instrument_on() || rt::game::coopnet::active();
     if (g_on)
       LOG_I("coop", "COOP ENT: instrument on (req %s, walk %s, meter %s, snapshots %s, apply %s)",
             g_req_path.empty() ? "off" : g_req_path.c_str(), g_ents.load() ? "on" : "off",
@@ -95,6 +98,9 @@ void env_init() {
             g_nosnap.load() ? "OFF (AC4_COOP_NOSNAP=1)" : "on");
   });
 }
+
+// One of the research switches wants the entity list, whatever the session does.
+bool instrument_on() { return g_watch_env || !g_req_path.empty() || g_ents.load() || !g_meter_path.empty(); }
 
 // Every committed block of the areas a game object can live in.
 template <typename Fn>
@@ -357,7 +363,7 @@ constexpr u32 kEntHp = 0x2a4;
 constexpr u32 kEntHpMax = 0x2a8;
 
 u32 g_pool_lo = 0, g_pool_hi = 0;  // the pool's address window, learned by one full scan
-double g_last_rescan = -1e9;
+bool g_scanned_playing = false;    // that scan has been made since the mission started
 
 // --- M1: the stable key ---------------------------------------------------------------------------
 // research\25 called the pool's spacing 0x7080, but a measurement of a live mission shows it is only
@@ -392,32 +398,88 @@ void take_entity(std::vector<Ent>& out, u32 a) {
   out.push_back(e);
 }
 
+// Calls fn(address) for every word in [from, end) that holds the actor vtable. Compares 64 KiB at a
+// time without looking at single words (an actor is one word in a million), and only memory that is
+// still committed when its turn comes.
+template <typename Fn>
+void scan_actors(u32 from, u32 end, Fn fn) {
+  constexpr u32 kStep = 0x10000;
+  const u32 key = __builtin_bswap32(kActorVt);  // guest words are big-endian
+  for (u32 a = (std::max(from, kEntAddrFloor) + 3) & ~3u; a < end;) {
+    const u32 stop = u32(std::min<u64>(end, u64(a & ~(kStep - 1)) + kStep)) & ~3u;
+    if (stop <= a) return;
+    if (rt::vm::committed(a, stop - a)) {
+      const u32* p = reinterpret_cast<const u32*>(mem() + a);
+      const u32 n = (stop - a) / 4;
+      u32 any = 0;
+      for (u32 i = 0; i < n; ++i) any |= u32(p[i] == key);
+      if (any)
+        for (u32 i = 0; i < n; ++i)
+          if (p[i] == key && rt::vm::committed(a + 4 * i, kEntHpMax + 4)) fn(a + 4 * i);
+    }
+    a = stop;
+  }
+}
+
+// The areas the game's heaps are in (no actor lives on a thread's stack).
+template <typename Fn>
+void for_each_heap_block(Fn fn) {
+  rt::vm::for_each_block(rt::vm::Area::Main, fn);
+  rt::vm::for_each_block(rt::vm::Area::User64k, fn);
+  rt::vm::for_each_block(rt::vm::Area::User1m, fn);
+}
+
 // `full` scans every committed block; otherwise only the window learned by the previous full scan,
 // which is the entity pool (its objects sit 0x7080 bytes apart, so the window is ~6 MB and cheap).
 void collect_entities(std::vector<Ent>& out, bool full) {
   out.clear();
   if (!full && g_pool_lo && g_pool_hi > g_pool_lo) {
     // the window can span uncommitted gaps (late reinforcements widen it): scan its committed parts
-    for_each_block([&](u32 begin, u32 size) {
-      const u32 from = std::max(begin, g_pool_lo), end = std::min(begin + size, g_pool_hi);
-      for (u32 a = (from + 3) & ~3u; a + kEntHpMax + 4 <= end; a += 4)
-        if (a >= kEntAddrFloor && r32(a) == kActorVt) take_entity(out, a);
+    for_each_heap_block([&](u32 begin, u32 size) {
+      scan_actors(std::max(begin, g_pool_lo), std::min(begin + size, g_pool_hi), [&](u32 a) { take_entity(out, a); });
     });
     if (!out.empty()) return;
   }
   u32 lo = 0, hi = 0;
-  for_each_block([&](u32 begin, u32 size) {
-    const u32 end = begin + size;
-    for (u32 a = (begin + 3) & ~3u; a + kEntHpMax + 4 <= end; a += 4) {
-      if (a < kEntAddrFloor || r32(a) != kActorVt) continue;
+  for_each_heap_block([&](u32 begin, u32 size) {
+    scan_actors(begin, begin + size, [&](u32 a) {
       take_entity(out, a);
       if (lo == 0 || a < lo) lo = a;
       if (a + kEntHpMax + 4 > hi) hi = a + kEntHpMax + 4;
-    }
+    });
   });
   if (lo) {
     g_pool_lo = lo;
     g_pool_hi = hi;
+  }
+}
+
+// Actors outside the window that no hook has reported (coop_entities_note_live) are looked for a slice
+// per frame. The whole memory in one go every 20 s, as this used to be, cost a 45-65 ms frame each time.
+std::vector<std::pair<u32, u32>> g_sweep_blocks;  // [begin, end)
+size_t g_sweep_at = 0;
+u32 g_sweep_pos = 0;
+
+void sweep_slice() {
+  constexpr u32 kSlice = 2u << 20;
+  if (g_sweep_at >= g_sweep_blocks.size()) {
+    g_sweep_blocks.clear();
+    g_sweep_at = 0;
+    g_sweep_pos = 0;
+    for_each_heap_block([](u32 begin, u32 size) {
+      if (begin + size > kEntAddrFloor) g_sweep_blocks.push_back({std::max(begin, kEntAddrFloor), begin + size});
+    });
+  }
+  for (u32 left = kSlice; left && g_sweep_at < g_sweep_blocks.size();) {
+    const auto [begin, end] = g_sweep_blocks[g_sweep_at];
+    const u32 from = std::max(begin, g_sweep_pos), to = u32(std::min<u64>(end, u64(from) + left));
+    scan_actors(from, to, [](u32 a) { rt::game::coop_entities_note_live(a); });
+    left -= std::min(left, to - from);
+    g_sweep_pos = to;
+    if (to >= end) {
+      ++g_sweep_at;
+      g_sweep_pos = 0;
+    }
   }
 }
 
@@ -439,8 +501,9 @@ void pool_dump_once(const std::vector<Ent>& ents, double now) {
 void entity_walk() {
   std::vector<Ent> ents;
   const double now = rt::log_time();
-  const bool full = (now - g_last_rescan > 20.0) || !g_pool_lo;
-  if (full) g_last_rescan = now;
+  // Once the mission is built, one look at everything; after that the window, the hooks and sweep_slice.
+  const bool full = !g_pool_lo || !g_scanned_playing;
+  if (rt::game::coopsession::phase() == rt::game::coopsession::kPlaying) g_scanned_playing = true;
   collect_entities(ents, full);
   std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) { return a.obj < b.obj; });
   g_ent_addr.clear();
@@ -715,6 +778,18 @@ struct SentState {
 };
 std::unordered_map<u32, SentState> g_sent;
 
+// Join: enemies the host last reported alive, address -> entity id (coop_entity_alive_on_host).
+std::mutex g_alive_mu;
+std::unordered_map<u32, u32> g_host_alive;
+
+void note_host_alive(u32 addr, u32 id, bool alive) {
+  std::lock_guard lk(g_alive_mu);
+  if (alive)
+    g_host_alive[addr] = id;
+  else
+    g_host_alive.erase(addr);
+}
+
 void drain_pending_live() {
   std::vector<u32> fresh;
   {
@@ -756,6 +831,13 @@ void snapshot_publish() {
   if (now - g_last_pub < 0.1) return;  // ~10 Hz
   g_last_pub = now;
   const u32 b1 = rt::game::coop_body(1), b2 = rt::game::coop_body(2);
+  {
+    // An address that holds no actor any more says nothing about the next one placed there.
+    std::lock_guard lk(g_dead_mu);
+    std::erase_if(g_host_dead, [](const auto& kv) {
+      return !rt::vm::committed(kv.first + kEntId, 4) || r32(kv.first) != kActorVt || r32(kv.first + kEntId) != kv.second;
+    });
+  }
   std::vector<rt::game::coopnet::SnapshotRecord> recs;
   recs.reserve(g_ent_addr.size());
   u16 ord = 0;
@@ -872,6 +954,16 @@ void snapshot_ingest() {
   const double now = rt::log_time();
   const u32 b1 = rt::game::coop_body(1), b2 = rt::game::coop_body(2);
   for (size_t i = 0; i < n; ++i) {
+    // A transform that is not a number (an entity caught while the host was building it) must not reach
+    // this game's physics; the next snapshot has it right.
+    bool sane = true;
+    for (float v : recs[i].position) sane = sane && std::isfinite(v);
+    for (float v : recs[i].rotation) sane = sane && std::isfinite(v);
+    if (!sane || !std::isfinite(recs[i].hp)) {
+      ++g_skip_sec;
+      ++g_skip_total;
+      continue;
+    }
     // Heap-shift-safe resolution (when host & join equip different AC parts, pool addresses can shift):
     //   1) Fast path: exact guest address AND matching entity_id (not a player body).
     //   2) Unique entity_id match in join's non-player pool.
@@ -950,6 +1042,7 @@ void snapshot_ingest() {
     }
     t.t_cur = now;
     t.have = true;
+    note_host_alive(addr, local_id, t.hp > 0.0f);
     ++g_apply_sec;
     ++g_apply_total;
   }
@@ -961,10 +1054,15 @@ void snapshot_apply() {
   if (!rt::game::coopnet::role_join() || g_targets.empty() || g_nosnap.load()) return;
   if (!rt::game::coopsession::linked_in_mission()) return;
   const double now = rt::log_time();
-  std::erase_if(g_targets, [](const auto& kv) {
+  std::erase_if(g_targets, [now](const auto& kv) {
     const u32 a = kv.first;
-    return !rt::vm::committed(a + kEntHpMax + 4, 4) || r32(a) != kActorVt ||
-           (kv.second.have && r32(a + kEntId) != kv.second.local_id);
+    // The host repeats every entity at least once a second. One it has not named for this long is gone
+    // over there without its death having been seen; it is left to this game (and can be shot down).
+    const bool forgotten = kv.second.have && now - kv.second.t_cur > 6.0;
+    const bool gone = forgotten || !rt::vm::committed(a + kEntHpMax + 4, 4) || r32(a) != kActorVt ||
+                      (kv.second.have && r32(a + kEntId) != kv.second.local_id);
+    if (gone) note_host_alive(a, 0, false);
+    return gone;
   });
   for (auto& kv : g_targets) {
     const u32 addr = kv.first;
@@ -1017,8 +1115,7 @@ void snapshot_apply() {
         continue;  // native death/explosion/wreck animation is running cleanly; don't stomp it
       }
       if (now - t.death_t < 8.0) continue;  // waiting for PPU thread to run f_00a50cb8
-      // Safety fallback only if an immortal/un-killable actor still has local_hp > 0 after 8 s (kills
-      // are spread out, so a large group takes a few seconds):
+      // Safety fallback only if an immortal/un-killable actor still has local_hp > 0 after 8 s:
       for (int row = 0; row < 3; ++row)
         for (int c = 0; c < 3; ++c) {
           ppu::wf32(addr + kEntRot + 16 * row + 4 * c, 0.0f);
@@ -1128,8 +1225,20 @@ size_t coop_entity_addrs(u32* out, size_t max) {
 
 void coop_entities_reset() { g_reset_req = true; }  // done on the frame thread (coop_entities_frame)
 
+bool coop_entity_alive_on_host(u32 addr) {
+  std::lock_guard lk(g_alive_mu);
+  const auto it = g_host_alive.find(addr);
+  return it != g_host_alive.end() && rt::vm::committed(addr + kEntId, 4) && r32(addr + kEntId) == it->second;
+}
+
 void do_reset() {
   g_targets.clear();
+  {
+    std::lock_guard lk(g_alive_mu);
+    g_host_alive.clear();
+  }
+  g_sweep_blocks.clear();
+  g_sweep_at = 0;
   g_sent.clear();
   g_ent_addr.clear();
   g_nonplayer_addr.clear();
@@ -1160,7 +1269,7 @@ void do_reset() {
   g_kills_queued_total = 0;
   g_pool_lo = g_pool_hi = 0;
   g_pool_dumped = false;
-  g_last_rescan = -1e9;
+  g_scanned_playing = false;
   g_seen_counter = 0;
   LOG_I("coop", "COOP ENT: reset for a new sortie");
 }
@@ -1190,15 +1299,13 @@ void coop_entities_note_dead(u32 addr) {
 size_t coop_entities_drain_kills(u32* out, size_t max) {
   if (!out || !max) return 0;
   std::lock_guard lk(g_kill_mu);
-  // One every 20 ms: 40 destroyed in one frame (m010, a whole group) crashed the join in its sound
-  // threads.
-  static double last_kill = -1e9;
-  const double now = rt::log_time();
-  if (g_pending_kills.empty() || now - last_kill < 0.02) return 0;
-  last_kill = now;
-  out[0] = g_pending_kills.front();
-  g_pending_kills.erase(g_pending_kills.begin());
-  return 1;
+  // All that is waiting, as in the host's game, where a ship and its turrets die in the same frame. Spread
+  // over a second or two (as this once was, against a crash whose cause race_hooks.cpp has since dealt
+  // with), turrets were still at work on a ship that was already being taken apart: m120 crashed in it.
+  const size_t n = std::min(max, g_pending_kills.size());
+  std::copy_n(g_pending_kills.begin(), n, out);
+  g_pending_kills.erase(g_pending_kills.begin(), g_pending_kills.begin() + std::ptrdiff_t(n));
+  return n;
 }
 
 size_t coop_entities_drain_part_breaks(PartBreakJob* out, size_t max) {
@@ -1257,6 +1364,9 @@ size_t coop_entities_drain_enemy_purges(u32* out_slots, size_t max) {
 void coop_entities_frame() {
   if (!coop_entities_on()) return;
   if (g_reset_req.exchange(false)) do_reset();
+  // Without a partner in the mission (menus, a mission played alone) nobody asks for the entity list.
+  if (!instrument_on() && (rt::game::coopsession::phase() != rt::game::coopsession::kPlaying || rt::game::coopsession::solo())) return;
+  sweep_slice();
   drain_pending_live();  // 1-frame discovery for newly spawned reinforcements/bosses
   poll_requests();
   snapshot_ingest();   // join: update the interpolation table from anything that arrived

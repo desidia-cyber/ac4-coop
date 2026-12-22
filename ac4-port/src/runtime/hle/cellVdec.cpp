@@ -384,6 +384,8 @@ struct Vdec {
 
 std::mutex g_mu;
 std::map<u32, std::shared_ptr<Vdec>> g_vdecs;
+std::atomic<std::chrono::steady_clock::time_point> g_last_activity{};  // of any decoder
+void note_activity() { g_last_activity.store(std::chrono::steady_clock::now(), std::memory_order_relaxed); }
 u32 g_next_handle = 0xf0000000;
 
 std::shared_ptr<Vdec> get(u32 handle) {
@@ -651,6 +653,7 @@ s32 open(s32 codec, u32 level, u32 specific, u32 mem_addr, u32 mem_size, s32 pri
   v->mem_size = mem_size;
   v->cb_func = cb->cbFunc;
   v->cb_arg = cb->cbArg;
+  note_activity();
   {
     std::lock_guard lk(g_mu);
     v->handle = g_next_handle;
@@ -749,6 +752,7 @@ s32 cellVdecDecodeAu(u32 handle, s32 mode, Ptr<CellVdecAuInfo> au) {
     v->cmds.push_back(std::move(c));
   }
   v->cv.notify_all();
+  note_activity();
   return CELL_OK;
 }
 
@@ -767,6 +771,7 @@ s32 get_picture(u32 handle, u32 fmt, u32 matrix, u8 alpha, u32 out_buff) {
     seq = v->seq_id;
   }
   v->cv.notify_all();  // room for the decoder
+  note_activity();
   if (p.seq != seq) return CELL_VDEC_ERROR_EMPTY;
   static std::atomic<u32> logged{0};
   if (logged.fetch_add(1) < 8)
@@ -839,6 +844,13 @@ s32 cellVdecSetFrameRate(u32 handle, s32 frc) {
 }
 
 }  // namespace
+
+// Seconds since an open decoder last took an access unit or gave out a picture; 0 with none open.
+double vdec_idle_seconds() {
+  std::lock_guard lk(g_mu);
+  if (g_vdecs.empty()) return 0;
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_last_activity.load()).count();
+}
 
 // Diagnostics at shutdown: decoder states.
 void vdec_dump() {

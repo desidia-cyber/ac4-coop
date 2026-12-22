@@ -104,8 +104,8 @@ int main(int argc, char** argv) {
     an.run();
     // Instruction rewrites (--patches FILE, any command, after analysis: they change immediates
     // only, never control flow; the emitter reads instruction words from the image). Lines:
-    //   imm <function entry> addis|lis <old> <new> <count>   [# comment]
-    // rewrite the 16-bit immediate of every addis (rA != 0) or lis (rA == 0) in the function whose
+    //   imm <function entry> addis|lis|li <old> <new> <count>   [# comment]
+    // rewrite the 16-bit immediate of every addis (rA != 0), lis or li (rA == 0) in the function whose
     // immediate is <old>; the number of matches must be <count>.
     for (int i = 3; i + 1 < argc; ++i) {
       if (std::string(argv[i]) != "--patches") continue;
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
         std::istringstream ls(line);
         std::string kind, fn, mn, o, v, cnt;
         if (!(ls >> kind)) continue;
-        if (kind != "imm" || !(ls >> fn >> mn >> o >> v >> cnt) || (mn != "addis" && mn != "lis"))
+        if (kind != "imm" || !(ls >> fn >> mn >> o >> v >> cnt) || (mn != "addis" && mn != "lis" && mn != "li"))
           throw std::runtime_error("bad patch line: " + line);
         u32 entry = parse_u32(fn.c_str()), old_imm = parse_u32(o.c_str()), new_imm = parse_u32(v.c_str());
         u32 want = parse_u32(cnt.c_str());
@@ -127,8 +127,8 @@ int main(int argc, char** argv) {
         u32 found = 0;
         for (u32 x : it->second.insns) {
           u32 w = img.r32(x);
-          bool lis = ((w >> 16) & 31) == 0;
-          if ((w >> 26) != 15 || (w & 0xffff) != old_imm || lis != (mn == "lis")) continue;
+          bool ra0 = ((w >> 16) & 31) == 0;
+          if ((w >> 26) != (mn == "li" ? 14u : 15u) || (w & 0xffff) != old_imm || ra0 != (mn != "addis")) continue;
           img.patch32(x, w, (w & 0xffff0000u) | (new_imm & 0xffff));
           ++found;
         }

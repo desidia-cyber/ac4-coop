@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "ppu/ppu_recomp.h"
+#include "runtime/game/coop_barrier.h"
 #include "runtime/game/coop_body.h"
 #include "runtime/game/coop_build.h"
 #include "runtime/game/coop_entities.h"
@@ -68,6 +70,7 @@ constexpr u32 kFlowVt = 0x101385f8, kFlowSortie = 68, kSortieVt = 0x10138b18;
 // (f_007cce6c -> f_007cca94): the join's automatic start is made from the same place (run s28d).
 constexpr u32 kMissionListVt = 0x10138598;
 std::atomic<u32> g_flow{0};  // the latest mission-flow scene (ctor_b this)
+std::atomic<double> g_at_list_tick{0};  // test runs: when the mission list was last updated
 // The TOC (r2) of the mission-flow code, seen at its constructor: f_007cca94 addresses its globals
 // through r2, and the menu update that reaches it does so through a function descriptor with its
 // own TOC - calling it with the menu's r2 read garbage and crashed (run s28f).
@@ -88,7 +91,7 @@ uint16_t g_autostart_tried = 0;     // join: the host epoch the automatic start 
 // join: the last host epoch this instance started. A mission is entered once: after it ends here (or
 // the player quits it) while the host is still in it, it is not started again (run s28g re-entered
 // epoch 30465 and replayed its events a second time).
-uint16_t g_join_played = 0;
+std::atomic<uint16_t> g_join_played{0};
 
 #pragma pack(push, 1)
 struct LobbyWire {
@@ -102,7 +105,9 @@ struct LobbyWire {
   uint32_t ev_count;     // host: events published in this epoch
   uint8_t keys_valid;    // 1 when keys[19] holds this player's live control table (TYPE A/B/CUSTOM)
   uint8_t keys[19];      // rt::game::kSlotCount (operator +60 / +80)
+  uint16_t mod_version;  // since 0.2.3 (cs::kModVersion); a shorter packet comes from an older release
 };
+constexpr size_t kLobbyWireV022 = offsetof(LobbyWire, mod_version);
 struct EventWire {
   uint16_t epoch;
   uint16_t len;
@@ -126,6 +131,12 @@ std::atomic<uint16_t> g_epoch{0};
 std::atomic<uint16_t> g_mission{0};  // the mission number (Ac4SortieScene +7976), for display
 std::atomic<uint32_t> g_key{0};      // the sortie being played (key_encode of f_007cca94's arguments)
 std::atomic<u32> g_root{0};          // the root scene, from the scene-change log
+// The load barrier decided to run this sortie without the partner: no second AC, no event relay, the
+// mission scripts run as they do in the original game (epoch 0). Until the sortie ends.
+std::atomic<bool> g_solo{false};
+std::atomic<bool> g_barrier_waiting{false};  // the game's own thread is held in load_barrier
+bool g_last_was_solo = false;                // the sortie before this one ended up without the partner
+double g_sortie_since = -1;                  // when phase kSortie began (a start the game then refuses)
 double g_autostart_at = -1e9, g_idle_since = -1;
 // join: a start decided inside the menu frame, made after it (autostart_after_frame)
 // the per-player objects (vtable 0x101463c0) of the two copies of the mission script, [1] and [2]
@@ -148,6 +159,7 @@ struct Peer {
   uint32_t ev_ack = 0, ev_count = 0;
   bool keys_valid = false;
   uint8_t keys[19] = {};
+  uint16_t mod_version = 0;  // 0: a release before 0.2.3
   double at = -1e9;
 } g_peer;
 
@@ -170,9 +182,15 @@ struct Unpaired {
   double at;
 };
 std::vector<Unpaired> g_unpaired;
+// The endless watches' calls by subject ("EtBoss" of OnNear_EtBoss and OnFar_EtBoss): the one the join was
+// last told about, when it last ran here and when it was published.
+struct LevelCall {
+  std::string call;
+  double seen = 0, published = 0;
+};
+std::map<std::string, LevelCall> g_level;
 constexpr double kPairWindow = 1.0;  // seconds; observed pairs are at most a few frames apart
 double g_last_resend = -1e9;
-uint32_t g_sent_upto = 0;  // highest seq sent at least once
 
 // Join: received events by seq, demuxed into main (mXXX.lua) and per-instance sub-script
 // (chara/*.lua, obj/*.lua) FIFO queues as soon as contiguous seqs arrive.
@@ -208,6 +226,9 @@ void dispatch_rx_locked() {
 
 double g_last_lobby = -1e9;
 double g_body_gone_since = -1;
+// A line on the HUD that goes away by itself, and since when the partner has been silent (g_mu).
+std::string g_notice;
+double g_notice_until = -1, g_lost_since = -1;
 std::string g_title;
 uint64_t g_polls_sec = 0, g_events_sec = 0;
 double g_last_stat = -1e9;
@@ -230,6 +251,7 @@ struct TestStats {
   double barrier_s = 0;
   double playing_t0 = -1;
   bool barrier_ok = false;
+  bool solo = false, solo_result = false;
   bool design_ok = false;
   bool p1_ok = false;
   bool p2_ok = false;
@@ -239,6 +261,7 @@ struct TestStats {
   size_t max_enemies = 0;
   uint32_t lua_errors = 0;
   std::string first_lua_err;
+  std::string results;  // the mission results that were set (2 failure, 3 success), repeats left out
 };
 
 std::once_flag g_at_init_once;
@@ -321,6 +344,29 @@ bool is_on_mission_screen() {
 
 double now_s() { return rt::log_time(); }
 
+void set_notice(const std::string& text, double seconds) {
+  std::lock_guard lk(g_mu);
+  g_notice = text;
+  g_notice_until = now_s() + seconds;
+}
+
+// ESC held while this game has the keyboard. The rig has no keyboard: AC4_COOP_TEST_ESC=<seconds> holds
+// it from that time in the barrier on.
+bool esc_held(double waited) {
+  if (g_at_on) {
+    static const char* const v = std::getenv("AC4_COOP_TEST_ESC");
+    if (v && *v && waited >= std::atof(v)) return true;
+  }
+  if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0) return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+  return pid == GetCurrentProcessId();
+}
+
+std::string version_name(uint16_t v) {
+  return v ? ac4::strprintf("0.%u.%u", unsigned(v / 10), unsigned(v % 10)) : std::string("0.2.2 or older");
+}
+
 bool host() { return net::role_host(); }
 bool join() { return net::role_join(); }
 
@@ -331,6 +377,7 @@ void send_lobby() {
   w.mission = g_mission.load();
   w.epoch = g_epoch.load();
   w.key = g_key.load();
+  w.mod_version = cs::kModVersion;
   u8 local_keys[rt::game::kSlotCount] = {};
   if (rt::game::key_assignment(local_keys)) {
     w.keys_valid = 1;
@@ -407,6 +454,9 @@ void send_event(uint16_t epoch, uint32_t seq, const std::string& text) {
   w.epoch = epoch;
   w.len = uint16_t(text.size() > sizeof buf - sizeof w ? sizeof buf - sizeof w : text.size());
   if (w.len < text.size()) {
+    // The tail is the list of query results: end it between two of them, so that the join asks its own
+    // game for the missing ones instead of reading half a number.
+    if (const size_t cut = text.rfind('\2', w.len - 1); cut != std::string::npos && cut > text.find('\3')) w.len = uint16_t(cut);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 20)
       LOG_E("coop", "COOP EV: event #%u is %zu bytes, cut to %u", seq, text.size(), unsigned(w.len));
@@ -439,6 +489,8 @@ void set_title(const std::string& t) {
   LOG_I("coop", "COOP SESSION: %s", t.c_str());
 }
 
+// The partner is in the mission this instance is in (g_mu held).
+
 const char* phase_name(uint8_t p) {
   switch (p) {
     case cs::kMenu: return "menu";
@@ -464,7 +516,18 @@ void update_title() {
   }
   s += "] ";
   if (!up) {
-    s += host() ? "- waiting for the partner to connect" : "- connecting to the host...";
+    const std::string why = net::link_problem();
+    if (!why.empty())
+      s += "- " + why;
+    else if (g_solo.load())
+      s += "- playing this mission alone";
+    else
+      s += host() ? "- waiting for the partner to connect" : "- connecting to the host...";
+  } else if (g_solo.load()) {
+    s += ac4::strprintf("- playing this mission alone | partner: %s %03u", phase_name(p.phase), p.mission);
+  } else if (g_phase.load() == cs::kMenu && p.at > 0 && p.mod_version != cs::kModVersion) {
+    s += "- the partner's mod is version " + version_name(p.mod_version) + ", yours is " + version_name(cs::kModVersion) +
+         ": both should install the same release";
   } else if (join() && g_phase.load() == cs::kPlaying && p.phase == cs::kMenu) {
     s += "- host returned to the hub (pause and quit to rejoin)";
   } else if (join() && g_phase.load() == cs::kPlaying && (p.phase == cs::kSortie || p.phase == cs::kBarrier) &&
@@ -493,6 +556,21 @@ void update_title() {
 // actor vtable); the next sortie sets the phase again.
 void phase_watchdog() {
   static bool seen_running = false;  // this mission's sortie threads were seen
+  // A sortie start the game did not carry out leaves the player on the mission screen: without this the
+  // partner would wait for a mission that never loads.
+  static double refused_since = -1;
+  if (g_phase.load() == cs::kSortie && is_on_mission_screen() && !rt::game::scene_alive("Ac4SortieScene")) {
+    const double t = now_s();
+    if (refused_since < 0) refused_since = t;
+    if (t - refused_since > 20.0 && t - g_sortie_since > 20.0) {
+      LOG_W("coop", "COOP SESSION: the sortie of epoch %u never started; back to the menu phase", g_epoch.load());
+      g_phase = cs::kMenu;
+      if (join()) g_join_played = 0;  // it was not played: the host's sortie may be started again
+      refused_since = -1;
+    }
+  } else {
+    refused_since = -1;
+  }
   if (g_phase.load() != cs::kPlaying) {
     g_body_gone_since = -1;
     seen_running = false;
@@ -513,6 +591,7 @@ void phase_watchdog() {
     LOG_I("coop", "COOP SESSION: mission %03u epoch %u over (player body gone); back to the menu phase", g_mission.load(),
           g_epoch.load());
     g_phase = cs::kMenu;
+    g_solo = false;
     g_body_gone_since = -1;
     seen_running = false;
   }
@@ -669,6 +748,8 @@ void exec_native_player_event(ppu::Ctx& ctx, const std::string& payload) {
   if (target) call_player_obj_method(ctx, target, slot, fn, a4, a5);
 }
 
+constexpr u32 kMissionSuccess = 3;  // MISSION_EVENT_STATE__SUCCESS (common\event\include\msgid.lua); 2 is failure
+
 void publish_native_event(const char* kind, u32 a4, u32 a5) {
   if (!host()) return;
   const uint16_t ep = g_epoch.load();
@@ -681,11 +762,10 @@ void publish_native_event(const char* kind, u32 a4, u32 a5) {
     if (!g_events.empty() && g_events.back() == msg) return;
     g_events.push_back(msg);
     seq = uint32_t(g_events.size());
-    g_sent_upto = seq;
     ++g_events_sec;
   }
   if (seq) send_event(ep, seq, msg);
-  if (std::strcmp(kind, "res") == 0 && a4 == 1u) g_kill_epoch = ep;
+  if (std::strcmp(kind, "res") == 0 && a4 == kMissionSuccess) g_kill_epoch = ep;
   LOG_W("coop", "COOP NATIVE host #%u epoch %u: %s(r4=%u, r5=%u) [chara script]", seq, ep, kind, a4, a5);
 }
 
@@ -708,7 +788,7 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
     return 0;
   }
   if (verb == "role") {
-    if (!net::active()) return 0;
+    if (!net::active() || g_solo.load()) return 0;  // nil: the scripts run as in the original game
     return lua_return_string(ctx, L, host() ? "host" : "join");
   }
   if (verb == "ev") {  // host: a top-level handler is about to run
@@ -717,17 +797,29 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
     const std::string call = rest.substr(0, rest.find('\x03'));  // handler name and arguments
     const std::string copy_arg = lua_arg_string(L, 1);
     const char copy = (copy_arg == "1" || copy_arg == "2") ? copy_arg[0] : 0;
+    const bool level = lua_arg_string(L, 2) == "level";
     uint32_t seq = 0;
     bool paired = false;
     {
       std::lock_guard lk(g_mu);
       if (ep) {
-        // WatchEntityDistNearInfinity / FarInfinity (m000, m280, m350) fire every frame while the
-        // player stays within range; collapse consecutive identical OnNear_*/OnFar_* payloads so
-        // g_events never floods with thousands of duplicate distance ticks.
-        const bool level_dist = (rest.rfind("OnNear_", 0) == 0 || rest.rfind("OnFar_", 0) == 0);
-        if (level_dist && !g_events.empty() && g_events.back() == rest) return 0;
-        if (copy) {
+        // An endless watch (near or far from something, outside the mission area) runs its handler every
+        // frame while it holds, in both copies: published when it begins or changes, and then every few
+        // seconds, because a message shown by it would be shown again.
+        if (level) {
+          // OnNear_X and OnFar_X are the two sides of one thing
+          std::string subject = call.substr(0, call.find('\x02'));
+          for (const char* side : {"OnNear_", "OnFar_"})
+            if (subject.rfind(side, 0) == 0) subject.erase(0, std::strlen(side));
+          LevelCall& c = g_level[subject];
+          const double t = now_s();
+          const bool repeat = c.call == call && t - c.seen < 1.0 && t - c.published < 4.0;
+          const bool flicker = !c.call.empty() && c.call != call && t - c.published < 0.25;
+          c.seen = t;
+          if (repeat || flicker) return 0;
+          c.call = call;
+          c.published = t;
+        } else if (copy) {
           const double t = now_s();
           std::erase_if(g_unpaired, [t](const Unpaired& u) { return t - u.at > kPairWindow; });
           for (auto it = g_unpaired.begin(); it != g_unpaired.end(); ++it)
@@ -741,7 +833,6 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
         if (!paired) {
           g_events.push_back(rest);
           seq = uint32_t(g_events.size());
-          g_sent_upto = seq;
         }
       }
       if (!paired) ++g_events_sec;
@@ -763,6 +854,22 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
       LOG_I("coop", "COOP EV host #%u epoch %u: %s", seq, ep, rest.substr(0, 160).c_str());
     return 0;
   }
+  // "p2": the second player's body stands (and has its number, 1001). "p2build": it is being built.
+  if (verb == "p2") return !rt::game::coop_p2_building() && rt::game::coop_body(2) ? lua_return_string(ctx, L, "1") : 0;
+  // "p2in": ... and its player is in this mission with us (an AC left standing by a lost partner wakes nobody).
+  // Enemy scripts ask only when it matters: the answer then goes by where the second player is.
+  if (verb == "p2in") {
+    if (rt::game::coop_p2_building() || !rt::game::coop_body(2) || !rt::game::coopsession::linked_in_mission()) return 0;
+    {
+      static std::set<std::string> said;  // each script once a mission
+      static uint16_t said_epoch = 0;
+      std::lock_guard lk(g_mu);
+      if (said_epoch != g_epoch.load()) said.clear(), said_epoch = g_epoch.load();
+      if (said.insert(rest).second) LOG_I("coop", "COOP AI: %s: goes by where the second player is", rest.c_str());
+    }
+    return lua_return_string(ctx, L, "1");
+  }
+  if (verb == "p2build") return rt::game::coop_p2_building() ? lua_return_string(ctx, L, "1") : 0;
   // chara/obj sub-script instance name: "sinit" from Initial, "sid" from a handler or the poll timer
   if (verb == "sinit" || verb == "sid") {
     const std::string sid = sub_script_instance(L, rest, verb == "sinit");
@@ -784,7 +891,6 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
       if (ep) {
         g_events.push_back(wire);
         seq = uint32_t(g_events.size());
-        g_sent_upto = seq;
       }
       ++g_events_sec;
     }
@@ -840,7 +946,7 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
   }
   if (verb == "flag") {  // test switches from the environment, e.g. "autokill" = AC4_COOP_TEST_AUTOKILL
     at_init();
-    if (rest == "autokill" && host() && g_kill_epoch.load() != g_epoch.load()) {
+    if (rest == "autokill" && host() && g_kill_epoch.load() != g_epoch.load() && g_result_epoch.load() != g_epoch.load()) {
       if (g_at_on && g_at_has_cur && g_at_cur.scenario == "autokill")
         return lua_return_string(ctx, L, ac4::strprintf("%.1f", g_at_cur.hold_s));
       const char* v = std::getenv("AC4_COOP_TEST_AUTOKILL");
@@ -861,6 +967,20 @@ int lua_command(ppu::Ctx& ctx, u32 L, const std::string& cmd) {
         return lua_return_string(ctx, L, ac4::strprintf("%.1f", g_at_cur.hold_s));
       const char* v = std::getenv("AC4_COOP_TEST_KILLP1");
       if (v && *v) return lua_return_string(ctx, L, v);
+    }
+    // "killnames" = AC4_COOP_TEST_KILLNAMES="m200=<name>,<name>;m210=...": what autokill kills in this
+    // mission (names of the mission's constants; tools/coop_test_suite.py works them out)
+    if (rest == "killnames" && host()) {
+      const char* v = std::getenv("AC4_COOP_TEST_KILLNAMES");
+      const std::string all = v ? v : "";
+      const std::string key = ac4::strprintf("m%03u=", unsigned(g_mission.load()));
+      for (size_t a = 0; a < all.size();) {
+        size_t b = all.find(';', a);
+        if (b == std::string::npos) b = all.size();
+        if (all.compare(a, key.size(), key) == 0) return lua_return_string(ctx, L, all.substr(a + key.size(), b - a - key.size()));
+        a = b + 1;
+      }
+      return 0;
     }
     if (rest == "autotest_succeed" && host()) {
       if (g_at_on && g_at_has_cur && g_at_cur.scenario == "smoke")
@@ -921,6 +1041,14 @@ void reset_rx_locked() {
   g_rx_next = 1;
   g_rx_contig = 0;
   g_replayed_count = 0;
+}
+
+// Join: from now on this sortie is the host's mission epoch `ep`. The queues and the epoch change
+// together, so a late event of the previous mission cannot slip in.
+void adopt_epoch_locked(uint16_t ep) {
+  reset_rx_locked();
+  g_epoch = ep;
+  g_join_played = ep;
 }
 
 // f_007cca94(flow, mission index, r5, r6): a player starts a sortie from the mission screen.
@@ -995,7 +1123,7 @@ bool on_sortie_start(ppu::Ctx& ctx) {
       std::lock_guard lk(g_mu);
       g_events.clear();
       g_unpaired.clear();
-      g_sent_upto = 0;
+      g_level.clear();
       if (g_at_on) {
         g_at_stats = TestStats{};
         g_at_stats.active = true;
@@ -1009,6 +1137,8 @@ bool on_sortie_start(ppu::Ctx& ctx) {
     g_key = mine;
     g_mission = 0;
     g_epoch = ep;
+    g_solo = false;
+    g_sortie_since = now_s();
     g_phase = cs::kSortie;
     LOG_W("coop", "COOP SESSION: host starts sortie index %u (r5 %d r6 %u, flow 0x%08x, lr 0x%08x) -> epoch %u",
           u32(ctx.r[4]) & 0xffff, int(s32(ctx.r[5])), u32(ctx.r[6]) & 1, u32(ctx.r[3]), u32(ctx.lr), ep);
@@ -1040,12 +1170,11 @@ bool on_sortie_start(ppu::Ctx& ctx) {
     g_key = p.key;
     g_mission = 0;
     {
-      // the queues and the epoch change together: a late event of the previous mission cannot slip in
       std::lock_guard lk(g_mu);
-      reset_rx_locked();
-      g_epoch = p.epoch;
+      adopt_epoch_locked(p.epoch);
     }
-    g_join_played = p.epoch;
+    g_solo = false;
+    g_sortie_since = now_s();
     g_phase = cs::kSortie;
     g_join_ready = false;
     if (g_at_on) {
@@ -1136,7 +1265,9 @@ void autostart_tick(ppu::Ctx& ctx, u32 flow) {
 void host_autotest_tick(ppu::Ctx& ctx, u32 flow) {
   (void)ctx;
   at_init();
-  if (!g_at_on || !host() || !net::active() || g_phase.load() != cs::kMenu || !net::peer_present()) {
+  // AC4_COOP_TEST_ALONE=1: the queue is played whether a partner is there and ready or not.
+  static const bool alone = std::getenv("AC4_COOP_TEST_ALONE") != nullptr;
+  if (!g_at_on || !host() || !net::active() || g_phase.load() != cs::kMenu || (!alone && !net::peer_present())) {
     g_at_hub_ready_since = -1;
     return;
   }
@@ -1148,7 +1279,7 @@ void host_autotest_tick(ppu::Ctx& ctx, u32 flow) {
     p = g_peer;
     stats_active = g_at_stats.active;
   }
-  if (stats_active || p.phase != cs::kMenu || !is_on_mission_screen()) {
+  if (stats_active || (!alone && p.phase != cs::kMenu) || !is_on_mission_screen()) {
     g_at_hub_ready_since = -1;
     return;
   }
@@ -1227,8 +1358,13 @@ void reset_mission_objects() {
   g_lua_handler_depth.store(0, std::memory_order_relaxed);
 }
 
-void note_scene_init() {
+void note_scene_init(int mission) {
   if (!net::active()) return;
+  g_solo = false;
+  // A sortie that did not come from the mission screen is a retry of the same mission, or the start of a
+  // new game: the menu's record then belongs to some earlier mission and must not be announced.
+  if (g_phase.load() != cs::kSortie && mission >= 0 && mission != int(g_mission.load())) g_key = 0;
+  note_mission_number(mission);
   {
     // the one point both machines pass before the mission's scripts run their Initial
     std::lock_guard lk(g_mu);
@@ -1243,9 +1379,10 @@ void note_scene_init() {
       std::lock_guard lk(g_mu);
       g_events.clear();
       g_unpaired.clear();
-      g_sent_upto = 0;
+      g_level.clear();
     }
     g_epoch = ep;
+    g_sortie_since = now_s();
     g_phase = cs::kSortie;
     LOG_W("coop", "COOP SESSION: host sortie init without menu accept (retry/prologue) -> fresh epoch %u", ep);
     send_lobby();
@@ -1254,15 +1391,16 @@ void note_scene_init() {
     // clear epoch so load_barrier adopts host's fresh retry/prologue epoch seamlessly.
     {
       std::lock_guard lk(g_mu);  // queues and epoch change together, as in on_sortie_start
-      reset_rx_locked();
       const Peer p = g_peer;
-      if ((p.phase == cs::kSortie || p.phase == cs::kBarrier) && p.epoch && p.epoch != g_epoch.load()) {
-        g_epoch = p.epoch;
-        g_join_played = p.epoch;
+      if ((p.phase == cs::kSortie || p.phase == cs::kBarrier) && p.epoch && p.epoch != g_epoch.load() &&
+          p.key == g_key.load()) {
+        adopt_epoch_locked(p.epoch);
       } else {
+        reset_rx_locked();
         g_epoch = 0;  // on_packet() will adopt host's new epoch as soon as host enters kSortie/kBarrier
       }
     }
+    g_sortie_since = now_s();
     g_phase = cs::kSortie;
     LOG_W("coop", "COOP SESSION: join sortie init without menu accept (retry/prologue) -> epoch %u", g_epoch.load());
     send_lobby();
@@ -1303,6 +1441,13 @@ void note_scene_change(uint32_t cur, uint32_t next) {
 }
 Phase phase() { return Phase(g_phase.load()); }
 
+bool solo() { return g_solo.load(std::memory_order_relaxed); }
+bool barrier_waiting() { return g_barrier_waiting.load(std::memory_order_relaxed); }
+
+bool partner_missing() {
+  return net::active() && !g_solo.load() && g_phase.load() == kPlaying && g_epoch.load() && !linked_in_mission();
+}
+
 bool linked_in_mission() {
   if (!net::active() || !net::peer_present()) return false;
   const uint16_t ep = g_epoch.load();
@@ -1313,11 +1458,16 @@ bool linked_in_mission() {
 
 void on_packet(uint8_t type, const uint8_t* p, size_t n) {
   if (type == kTypeLobby) {
-    if (n < sizeof(LobbyWire)) return;
-    LobbyWire w;
-    std::memcpy(&w, p, sizeof w);
+    if (n < kLobbyWireV022) return;
+    LobbyWire w{};
+    std::memcpy(&w, p, n < sizeof w ? n : sizeof w);
     std::lock_guard lk(g_mu);
     const bool changed = w.phase != g_peer.phase || w.epoch != g_peer.epoch || w.mission != g_peer.mission;
+    if (host() && !g_solo.load() && g_phase.load() == kPlaying && g_peer.epoch == g_epoch.load() && g_peer.phase == kPlaying &&
+        w.phase == kMenu && g_result_epoch.load() != g_epoch.load()) {
+      g_notice = "THE PARTNER LEFT THE MISSION - CONTINUING WITHOUT THEM";
+      g_notice_until = now_s() + 10.0;
+    }
     g_peer.phase = w.phase;
     g_peer.mission = w.mission;
     g_peer.epoch = w.epoch;
@@ -1330,21 +1480,19 @@ void on_packet(uint8_t type, const uint8_t* p, size_t n) {
       g_peer.keys_valid = true;
     }
     g_peer.at = now_s();
+    if (g_peer.mod_version != w.mod_version) {
+      g_peer.mod_version = w.mod_version;
+      if (w.mod_version != kModVersion)
+        LOG_W("coop", "COOP SESSION: the partner's mod is version %s, this one is %s", version_name(w.mod_version).c_str(),
+              version_name(kModVersion).c_str());
+    }
     if (changed)
       LOG_I("coop", "COOP SESSION: partner is now %s, mission %03u record 0x%08x epoch %u", phase_name(w.phase), w.mission,
             w.key, w.epoch);
     // A join that accepted first (or clicked Retry) adopts the host's epoch once the host is ready.
     if (join() && (g_phase.load() == kSortie || g_phase.load() == kBarrier) && g_epoch.load() == 0 &&
-        (w.phase == kSortie || w.phase == kBarrier) && w.epoch && w.epoch != g_join_played &&
-        (w.key == g_key.load() || g_key.load() == 0)) {
-      g_epoch = w.epoch;
-      g_join_played = w.epoch;
-      g_rx.clear();
-      g_main_q.clear();
-      g_sub_q.clear();
-      g_rx_next = 1;
-      g_rx_contig = 0;
-      g_replayed_count = 0;
+        (w.phase == kSortie || w.phase == kBarrier) && w.epoch && w.epoch != g_join_played && w.key == g_key.load()) {
+      adopt_epoch_locked(w.epoch);
       LOG_W("coop", "COOP SESSION: join adopts the host's epoch %u for mission record 0x%08x", w.epoch, w.key);
     }
     return;
@@ -1357,6 +1505,7 @@ void on_packet(uint8_t type, const uint8_t* p, size_t n) {
     std::lock_guard lk(g_mu);
     if (w.epoch != g_epoch.load() || !w.seq) return;  // another mission instance (or not followed yet)
     if (w.seq < g_rx_next) return;                    // already taken by the script
+    if (w.seq - g_rx_next > 4096) return;             // not a number this host can have reached
     g_rx.emplace(w.seq, std::string(reinterpret_cast<const char*>(p + sizeof w), w.len));
     while (g_rx_contig + 1 < g_rx_next || g_rx.count(g_rx_contig + 1)) ++g_rx_contig;
     dispatch_rx_locked();
@@ -1394,6 +1543,17 @@ void frame() {
   at_init();
   const double t = now_s();
   if (t - g_last_lobby > 0.2) send_lobby();
+  {
+    static bool was_up = false;
+    const bool up = net::peer_present();
+    if (up != was_up) {
+      was_up = up;
+      LOG_I("coop", "COOP SESSION: partner %s", up ? "connected" : "connection lost");
+      set_notice(up ? "PARTNER CONNECTED" : "PARTNER DISCONNECTED", 6.0);
+      std::lock_guard lk(g_mu);
+      g_lost_since = up ? -1.0 : t;
+    }
+  }
   if (host() && t - g_last_resend > 0.25) {
     g_last_resend = t;
     resend_events();
@@ -1402,7 +1562,7 @@ void frame() {
   phase_watchdog();
   update_title();
   if (g_at_on) {
-    if (linked_in_mission() && rt::game::mission_running()) {
+    if ((linked_in_mission() || g_solo.load() || partner_missing()) && rt::game::mission_running()) {
       const u32 b1 = rt::game::coop_body(1);
       const u32 b2 = rt::game::coop_body(2);
       double p2pos[3] = {};
@@ -1448,17 +1608,17 @@ void frame() {
       }
       if (flush) {
         if (host()) g_at_has_cur = false;
-        const bool res_ok = (g_result_epoch.load() == snap.epoch);
+        const bool res_ok = snap.solo ? snap.solo_result : (g_result_epoch.load() == snap.epoch);
         const double total_s = t - snap.sortie_t0;
         const std::string line = ac4::strprintf(
             "{\"event\":\"mission\",\"role\":\"%s\",\"mission\":%d,\"hard\":%d,\"scenario\":\"%s\",\"epoch\":%u,"
-            "\"status\":\"completed\",\"total_s\":%.1f,\"barrier_ok\":%s,\"barrier_s\":%.1f,\"design_ok\":%s,"
+            "\"status\":\"completed\",\"total_s\":%.1f,\"barrier_ok\":%s,\"solo\":%s,\"barrier_s\":%.1f,\"design_ok\":%s,"
             "\"p1_ok\":%s,\"p2_ok\":%s,\"p2_disp\":%.2f,\"max_enemies\":%zu,\"host_events\":%u,\"join_replayed\":%u,"
-            "\"result_synced\":%s,\"lua_errors\":%u,\"first_lua_err\":\"%s\"}",
+            "\"result_synced\":%s,\"results\":\"%s\",\"lua_errors\":%u,\"first_lua_err\":\"%s\"}",
             host() ? "host" : "join", snap.mission, snap.hard, json_escape(snap.scenario).c_str(), snap.epoch,
-            total_s, snap.barrier_ok ? "true" : "false", snap.barrier_s, snap.design_ok ? "true" : "false",
+            total_s, snap.barrier_ok ? "true" : "false", snap.solo ? "true" : "false", snap.barrier_s, snap.design_ok ? "true" : "false",
             snap.p1_ok ? "true" : "false", snap.p2_ok ? "true" : "false", snap.p2_max_disp, snap.max_enemies,
-            hev, jrep, res_ok ? "true" : "false", snap.lua_errors, json_escape(snap.first_lua_err).c_str());
+            hev, jrep, res_ok ? "true" : "false", snap.results.c_str(), snap.lua_errors, json_escape(snap.first_lua_err).c_str());
         LOG_W("coop", "COOP AUTOTEST RESULT: %s", line.c_str());
         at_write_line(line);
       }
@@ -1490,81 +1650,125 @@ void note_local_keys_changed() {
 std::string hud_banner() {
   if (!net::active()) return {};
   const Phase ph = Phase(g_phase.load());
-  if (ph == kBarrier) {
-    return net::peer_present()
-               ? "CO-OP LOAD BARRIER - WAITING FOR PARTNER  (HOLD ESC TO START SOLO)"
-               : "CO-OP LOAD BARRIER - PARTNER DISCONNECTED  (HOLD ESC OR WAIT 20S TO START SOLO)";
-  }
-  if (ph != kPlaying) return {};
-  if (!net::peer_present()) return "PARTNER CONNECTION LOST - RECONNECTING...";
+  const bool up = net::peer_present();
+  const uint16_t ep = g_epoch.load();
+  const double t = now_s();
   Peer p;
+  std::string note;
+  double lost_since;
   {
     std::lock_guard lk(g_mu);
     p = g_peer;
+    if (t < g_notice_until) note = g_notice;
+    lost_since = g_lost_since;
   }
-  if (join() && p.phase == kMenu) return "HOST RETURNED TO HUB - PAUSE & QUIT TO REJOIN";
-  if (join() && (p.phase == kSortie || p.phase == kBarrier) && p.epoch && p.epoch != g_epoch.load())
-    return "HOST RESTARTED MISSION - PAUSE -> RETRY OR QUIT TO REJOIN";
+  const bool peer_starting = up && (p.phase == kSortie || p.phase == kBarrier) && p.epoch;
+  if (ph == kBarrier) {
+    const char* const alone = " - HOLD ESC TO START ALONE";
+    if (!up) return std::string("MISSION LOADED - THE PARTNER IS NOT CONNECTED") + alone;
+    if (ep && p.epoch == ep) return p.phase == kSortie ? std::string("WAITING FOR THE PARTNER TO FINISH LOADING") + alone : "STARTING...";
+    if (join()) return std::string("WAITING FOR THE HOST TO START THIS MISSION") + alone;
+    if (p.phase == kPlaying) return std::string("THE PARTNER IS STILL IN ANOTHER MISSION") + alone;
+    return std::string("MISSION LOADED - WAITING FOR THE PARTNER ON THE MISSION SCREEN") + alone;
+  }
+  if (ph == kPlaying) {
+    if (g_solo.load()) {
+      if (join() && peer_starting) return "THE HOST STARTED A MISSION - PAUSE AND QUIT TO JOIN IT";
+      return note;
+    }
+    if (!up) {
+      const double gone = lost_since < 0 ? 0.0 : t - lost_since;
+      if (gone < 20.0) return host() ? "PARTNER CONNECTION LOST - RECONNECTING..." : "HOST CONNECTION LOST - RECONNECTING...";
+      if (join()) return "THE HOST IS GONE - PAUSE AND QUIT TO RETURN TO THE HUB";
+      return gone < 35.0 ? "THE PARTNER IS GONE - CONTINUING WITHOUT THEM" : "";
+    }
+    if (host() && p.phase == kSortie && p.epoch == ep) return "THE PARTNER IS STILL LOADING";
+    if (join() && p.phase == kMenu) return "THE HOST RETURNED TO THE HUB - PAUSE AND QUIT TO REJOIN";
+    if (join() && peer_starting && p.epoch != ep)
+      return p.key == g_key.load() ? "THE HOST RESTARTED THE MISSION - PAUSE, THEN RETRY OR QUIT TO REJOIN"
+                                   : "THE HOST STARTED ANOTHER MISSION - PAUSE AND QUIT TO JOIN IT";
+    if (join() && p.phase == kPlaying && p.epoch != ep) return "THE HOST IS IN ANOTHER MISSION - PAUSE AND QUIT TO REJOIN";
+    return note;
+  }
+  if (ph == kMenu) {
+    std::string why = net::link_problem();
+    if (!why.empty()) {
+      for (char& c : why)
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+      return why;
+    }
+    if (join() && peer_starting && p.epoch != g_join_played) return "THE HOST IS WAITING - RETURN TO THE MISSION SCREEN TO START";
+    return note;
+  }
   return {};
 }
 
 void load_barrier() {
   if (!net::active()) return;
   if (g_phase.load() == kMenu) {
-    // A sortie that did not come through the mission-flow constructor (should not happen): unsynced.
-    LOG_W("coop", "COOP BARRIER: no mission accept was seen for this sortie; it runs unsynced");
+    LOG_W("coop", "COOP BARRIER: no mission accept was seen for this sortie; it runs without the partner");
+    g_solo = true;
+    g_epoch = 0;
     return;
   }
+  struct Waiting {
+    Waiting() { g_barrier_waiting = true; }
+    ~Waiting() { g_barrier_waiting = false; }
+  } waiting;
   g_phase = kBarrier;
   const double t0 = now_s();
   LOG_W("coop", "COOP BARRIER: mission %03u (record 0x%08x) epoch %u loaded; waiting for the partner", g_mission.load(),
         g_key.load(), g_epoch.load());
-  bool ever_seen = net::peer_present();
-  double last_seen = t0;
-  double both_at = -1.0;
-  double esc_since = -1.0;
-  bool barrier_succeeded = false;
-  bool design_succeeded = false;
+  const bool alone_before = g_last_was_solo;
+  double last_seen = t0, both_at = -1.0, esc_since = -1.0, apart_since = -1.0;
+  bool was_together = false, designs_done = false;
+  using coopbarrier::Do;
+  Do todo = Do::kWait;
   for (;;) {
     net::pump();
-    const uint16_t ep = g_epoch.load();  // a join that came first adopts the host's epoch meanwhile
-    bool peer_ready = false, designs_done = false;
+    const double t = now_s();
+    coopbarrier::View v;
+    v.peer_present = net::peer_present();
+    v.peer_ever = net::peer_ever_seen();
+    if (v.peer_present) last_seen = t;
+    v.silent_s = t - last_seen;
     {
       std::lock_guard lk(g_mu);
-      peer_ready = ep && g_peer.epoch == ep && g_peer.phase >= kBarrier;
+      // The host may have started this mission over while this side was still loading it.
+      if (join() && v.peer_present && (g_peer.phase == kSortie || g_peer.phase == kBarrier) && g_peer.epoch &&
+          g_peer.epoch != g_epoch.load() && g_peer.epoch != g_join_played && g_peer.key == g_key.load()) {
+        adopt_epoch_locked(g_peer.epoch);
+        LOG_W("coop", "COOP BARRIER: the host started this mission again; following it to epoch %u", g_peer.epoch);
+      }
+      const uint16_t ep = g_epoch.load();  // a join that came first adopts the host's epoch meanwhile
+      v.epoch = ep;
+      v.peer_epoch = g_peer.epoch;
+      v.peer_phase = g_peer.phase;
       const bool got_peer = (g_peer_design_epoch == ep && (g_peer_design_mask & 0xffu) == 0xffu);
       const bool peer_got_mine = (g_peer.epoch == ep && (g_peer.design_mask & 0xffu) == 0xffu);
-      const bool no_local = !g_local_design_valid;
-      designs_done = (got_peer && (peer_got_mine || no_local));
+      designs_done = got_peer && (peer_got_mine || !g_local_design_valid);
     }
-    const double t = now_s();
-    if (peer_ready) {
-      if (both_at < 0.0) both_at = t;
-      if (designs_done || (t - both_at > 5.0)) {
-        barrier_succeeded = true;
-        design_succeeded = designs_done;
-        break;
-      }
-    }
-    if (net::peer_present()) {
-      ever_seen = true;
-      last_seen = t;
-    }
-    // Hold ESC for 1.5 s to cancel waiting at the load barrier and start solo cleanly.
-    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
-      if (esc_since < 0.0) esc_since = t;
-      if (t - esc_since >= 1.5) {
-        LOG_W("coop", "COOP BARRIER: user held ESC for 1.5 s; cancelling barrier and starting solo");
-        break;
-      }
-    } else {
-      esc_since = -1.0;
-    }
-    // Smart timeout: if partner was connected and dropped out completely, give them 20 s (survives
-    // brief load stalls) instead of freezing for 5 minutes; if never connected yet, wait up to 120 s.
-    const double timeout_s = ever_seen ? 20.0 : 120.0;
-    if (t - last_seen > timeout_s) {
-      LOG_E("coop", "COOP BARRIER: no packet from the partner for %.0f s; starting without them", timeout_s);
+    v.designs_done = designs_done;
+    const bool together = v.epoch && v.peer_epoch == v.epoch && v.peer_phase >= kSortie;
+    if (together) was_together = true;
+    if (!coopbarrier::apart(host(), v, was_together)) apart_since = -1.0;
+    else if (apart_since < 0.0) apart_since = t;
+    v.apart_s = apart_since < 0.0 ? 0.0 : t - apart_since;
+    const bool ready = v.peer_present && together && v.peer_phase >= kBarrier;
+    if (!ready) both_at = -1.0;
+    else if (both_at < 0.0) both_at = t;
+    v.ready_s = both_at < 0.0 ? 0.0 : t - both_at;
+    if (!esc_held(t - t0)) esc_since = -1.0;
+    else if (esc_since < 0.0) esc_since = t;
+    v.esc = esc_since >= 0.0 && t - esc_since >= 1.5;
+    v.alone_before = alone_before;
+    todo = coopbarrier::decide(v);
+    if (todo != Do::kWait) {
+      LOG_W("coop", "COOP BARRIER: %s after %.1f s%s (partner %s, phase %s, epoch %u)",
+            todo == Do::kStart        ? "both ready"
+            : todo == Do::kStartEarly ? "starting before the partner has finished loading"
+                                      : "starting without the partner",
+            t - t0, v.esc ? " (ESC)" : "", v.peer_present ? "connected" : "not connected", phase_name(v.peer_phase), v.peer_epoch);
       break;
     }
     if (t - g_last_lobby > 0.05) send_lobby();
@@ -1572,19 +1776,32 @@ void load_barrier() {
     update_title();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
+  g_last_was_solo = todo == Do::kSolo;
+  if (todo == Do::kSolo) {
+    {
+      std::lock_guard lk(g_mu);
+      reset_rx_locked();
+      g_events.clear();
+      g_unpaired.clear();
+      g_level.clear();
+      g_epoch = 0;
+    }
+    g_solo = true;
+    set_notice("PLAYING THIS MISSION WITHOUT THE PARTNER", 10.0);
+  }
   g_phase = kPlaying;
   if (g_at_on) {
     std::lock_guard lk(g_mu);
     if (g_at_stats.active) {
-      g_at_stats.barrier_ok = barrier_succeeded;
-      g_at_stats.design_ok = design_succeeded;
+      g_at_stats.barrier_ok = todo == Do::kStart;
+      g_at_stats.solo = todo == Do::kSolo;
+      g_at_stats.design_ok = todo == Do::kStart && designs_done;
       g_at_stats.barrier_s = now_s() - t0;
       if (g_mission.load() > 0 && g_at_stats.mission <= 0) g_at_stats.mission = int(g_mission.load());
     }
   }
   send_lobby();
-  LOG_W("coop", "COOP BARRIER: both ready after %.1f s; mission %03u epoch %u starts", now_s() - t0, g_mission.load(),
-        g_epoch.load());
+  LOG_W("coop", "COOP BARRIER: mission %03u epoch %u starts%s", g_mission.load(), g_epoch.load(), g_solo.load() ? " (alone)" : "");
 }
 
 bool autotest_enabled() {
@@ -1625,7 +1842,20 @@ bool autotest_pad_override(uint32_t port, uint16_t* d1, uint16_t* d2, uint8_t* l
   }
 
   // Phase B: Hub at rest — hands off! host_autotest_tick / autostart_tick launch missions directly.
-  if (in_hub && !in_sortie) return false;
+  // Except when the list, once seen, has stopped being updated: the hub is showing a notice ("Acquired
+  // Arm unit ...") over it after a mission was won, which waits for a button.
+  static std::atomic<double> hub_since{-1};
+  if (!(in_hub && !in_sortie)) hub_since = -1;
+  if (in_hub && !in_sortie) {
+    if (hub_since.load() < 0) hub_since = t;
+    const double listed = g_at_list_tick.load();
+    if (listed <= 0 || t - std::max(listed, hub_since.load()) < 4) return false;
+    if (std::fmod(t, 1.5) < 0.15) *d2 |= kCross;
+    return true;
+  }
+
+  // Without the partner nothing is steered: the mission plays out around a standing AC.
+  if ((g_solo.load() || partner_missing()) && running) return false;
 
   // Phase C: Active gameplay — Joiner injects a deterministic 5 s movement/combat/weapon-switch test.
   if (linked_in_mission() && running) {
@@ -1858,6 +2088,7 @@ void hook_menu_tick(Ctx& ctx, void (*orig)(Ctx&)) {
     rt::game::coop_entities_note_dead(scene);
   }
   if (!rt::vm::committed(scene, 4) || r32(scene) != kMissionListVt) return;
+  if (g_at_on) g_at_list_tick = now_s();
   const u32 flow = g_flow.load();
   if (!flow) return;
   if (rt::game::coopnet::role_join()) {
@@ -1901,7 +2132,10 @@ static void player_redirect(Ctx& ctx, void (*orig)(Ctx&), const char* what) {
 // unpatched chara scripts from unilaterally ending the joiner's mission.
 static void native_event_gate(Ctx& ctx, void (*orig)(Ctx&), const char* kind, const char* what, bool block_on_join) {
   const bool is_end_or_res = (std::strcmp(kind, "res") == 0 || std::strcmp(kind, "end") == 0);
-  if (!t_in_native_exec && rt::game::coopsession::linked_in_mission() &&
+  // The host's calls go out while the partner is away as well: the event list is replayed to them when
+  // they are back (or have finished loading).
+  const bool sharing = !g_solo.load() && g_phase.load() == cs::kPlaying && g_epoch.load() != 0;
+  if (!t_in_native_exec && (host() ? sharing : rt::game::coopsession::linked_in_mission()) &&
       g_lua_handler_depth.load(std::memory_order_relaxed) == 0) {
     const u32 a4 = u32(ctx.r[4]), a5 = u32(ctx.r[5]);
     if (join() && block_on_join) {
@@ -1912,9 +2146,15 @@ static void native_event_gate(Ctx& ctx, void (*orig)(Ctx&), const char* kind, co
     }
     if (host()) publish_native_event(kind, a4, a5);
   }
-  if (is_end_or_res && rt::game::coopsession::linked_in_mission()) {
-    const uint16_t ep = g_epoch.load(std::memory_order_relaxed);
-    if (ep) g_result_epoch.store(ep, std::memory_order_relaxed);
+  if (is_end_or_res && sharing) g_result_epoch.store(g_epoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  if (is_end_or_res && g_at_on) {
+    std::lock_guard lk(g_mu);
+    if (g_solo.load()) g_at_stats.solo_result = true;
+    if (std::strcmp(kind, "res") == 0 && g_at_stats.results.size() < 40) {
+      const std::string v = ac4::strprintf("%u", u32(ctx.r[4]));
+      std::string& all = g_at_stats.results;
+      if (all.substr(all.rfind(',') + 1) != v) all += (all.empty() ? "" : ",") + v;
+    }
   }
   player_redirect(ctx, orig, what);
 }

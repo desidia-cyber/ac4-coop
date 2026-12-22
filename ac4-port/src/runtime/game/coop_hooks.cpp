@@ -18,6 +18,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -27,6 +28,7 @@
 #include "runtime/game/coop_build.h"
 #include "runtime/game/coop_entities.h"
 #include "runtime/game/coop_net.h"
+#include "runtime/game/coop_session.h"
 #include "runtime/game/coop_watch.h"
 #include "runtime/log.h"
 #include "runtime/memory.h"
@@ -55,8 +57,11 @@ bool freeze_on() {
     on = (n > 0) ? (b[0] != '0') : rt::game::coopnet::role_join();
     if (on) LOG_I("coop", "COOP FREEZE: non-player local simulation will be frozen on the join");
   });
-  return on && rt::game::coopnet::role_join();
+  return on && rt::game::coopnet::role_join() && !rt::game::coopsession::solo();
 }
+
+// Damage dealt by this file (a death or a broken part the host reported): never held back.
+thread_local bool t_host_damage = false;
 
 // One line per call site and object, then one summary line a second, so a mission-long stream of
 // damage remains readable.
@@ -122,6 +127,68 @@ void hook_hp_set(Ctx& ctx, void (*orig)(Ctx&)) {
   orig(ctx);
 }
 
+// 0x00a5091c: ApplyDamage(r3 entity, r4 message {type, part, damage, ...}, r5 flag). With flag 0 it takes
+// the damage off the hit points at +0x2a4 and, when they reach 0, sends the entity its death event
+// 0x80020064 (explosion, wreck, script callbacks). Nothing undoes that event, so on the join a death must
+// not come from its own copy of the fight: most enemies have one hit point, and a shot that hit only here
+// left an enemy destroyed on this screen and alive in the host's game. The hit itself still runs.
+void hook_apply_damage(Ctx& ctx, void (*orig)(Ctx&)) {
+  const u32 self = u32(ctx.r[3]), msg = u32(ctx.r[4]);
+  if (!rt::game::coopnet::active() || t_host_damage || !self) {
+    orig(ctx);
+    return;
+  }
+  const u32 b1 = rt::game::coop_body(1), b2 = rt::game::coop_body(2);
+  const bool join = rt::game::coopnet::role_join();
+  if ((self == b2 || (join && self == b1)) && rt::game::coopsession::partner_missing()) {
+    // Nobody steers the partner's AC now, and the join's own is the host's to judge: neither may end the
+    // mission while the connection is down.
+    static std::atomic<uint64_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) < 10)
+      LOG_I("coop", "COOP HP: no damage to 0x%08x (id %u) while the partner is away", self, r32(self + 4));
+    return;
+  }
+  if (!join || u32(ctx.r[5]) != 0 || !rt::vm::committed(self + kHp, 4) || !rt::vm::committed(msg + 8, 4) ||
+      !rt::game::coopsession::linked_in_mission()) {
+    orig(ctx);
+    return;
+  }
+  const float hp = float(rf32(self + kHp)), damage = float(rf32(msg + 8));
+  // The part that was hit can scale the damage: anything near a kill is treated as one.
+  const bool deadly = hp > 0.0f && std::isfinite(damage) && damage >= hp * 0.5f;
+  bool alive_on_host = false;
+  if (deadly) alive_on_host = self == b1 || self == b2 ? rt::game::coop_player_alive_on_host(self == b1 ? 1 : 2)
+                                                       : rt::game::coop_entity_alive_on_host(self);
+  if (!alive_on_host) {
+    orig(ctx);
+    return;
+  }
+  const float held = hp + damage * 64.0f;
+  wf32(self + kHp, held);
+  orig(ctx);
+  const float dealt = held - float(rf32(self + kHp));
+  const float left = std::isfinite(dealt) ? hp - dealt : hp;
+  wf32(self + kHp, left > hp * 0.01f ? left : hp * 0.01f);
+  static std::atomic<uint64_t> n{0};
+  const uint64_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (c <= 40 || c % 200 == 0)
+    LOG_I("coop", "COOP HP: 0x%08x (id %u) stays alive here until the host reports its death (hp %.1f, damage %.1f; %llu so far)",
+          self, r32(self + 4), double(hp), double(damage), (unsigned long long)c);
+}
+
+// Runs the game's own destruction of `tgt` for a death the host reported.
+void native_kill(Ctx& ctx, u32 tgt, float hp) {
+  const Ctx saved = ctx;
+  ctx.r[1] = saved.r[1] - 128u;
+  ctx.r[2] = kGameToc;
+  ctx.r[3] = tgt;
+  ctx.f[1] = double(hp) + 10000.0;
+  t_host_damage = true;
+  f_00a50cb8(ctx);
+  t_host_damage = false;
+  ctx = saved;
+}
+
 void drain_ppu_coop_jobs(Ctx& ctx) {
   const u32 b1 = rt::game::coop_body(1), b2 = rt::game::coop_body(2);
   if (!b1 || !b2) return;
@@ -129,8 +196,18 @@ void drain_ppu_coop_jobs(Ctx& ctx) {
   if (in_ppu_jobs) return;
   in_ppu_jobs = true;
   if (rt::game::coopnet::role_join()) {
-    u32 kills[16];
-    const size_t nk = rt::game::coop_entities_drain_kills(kills, 16);
+    // An AC the host saw destroyed (this player's, or the host's own): its explosion plays here too.
+    for (int which = 1; which <= 2; ++which) {
+      const u32 body = which == 1 ? b1 : b2;
+      if (!rt::game::coop_take_player_death(which) || !rt::vm::committed(body + kHp, 4)) continue;
+      const float hp = float(rf32(body + kHp));
+      if (!(hp > 0.0f)) continue;
+      native_kill(ctx, body, hp);
+      LOG_I("coop", "COOP DEATH: the host reports player body%d 0x%08x destroyed (hp %.1f -> %.1f)", which, body, double(hp),
+            double(rf32(body + kHp)));
+    }
+    u32 kills[64];
+    const size_t nk = rt::game::coop_entities_drain_kills(kills, 64);
     for (size_t i = 0; i < nk; ++i) {
       const u32 tgt = kills[i];
       if (tgt < 0x10000000u || tgt == b1 || tgt == b2 || !rt::vm::committed(tgt + 0x2a8, 4)) continue;
@@ -140,12 +217,7 @@ void drain_ppu_coop_jobs(Ctx& ctx) {
       const float cur_hp = float(rf32(tgt + kHp));
       if (!std::isfinite(cur_hp) || cur_hp <= 0.0f) continue;
       const Ctx saved = ctx;
-      ctx.r[1] = saved.r[1] - 128u;
-      ctx.r[2] = kGameToc;
-      ctx.r[3] = tgt;
-      ctx.f[1] = double(cur_hp) + 10000.0;
-      f_00a50cb8(ctx);
-      ctx = saved;
+      native_kill(ctx, tgt, cur_hp);
       float after_hp = float(rf32(tgt + kHp));
       bool via_event = false;
       if (std::isfinite(after_hp) && after_hp > 0.0f) {
@@ -211,7 +283,9 @@ void drain_ppu_coop_jobs(Ctx& ctx) {
         ctx.r[3] = tgt;
         ctx.r[4] = msg_sp;
         ctx.r[5] = 0;
+        t_host_damage = true;
         f_00a5091c(ctx);
+        t_host_damage = false;
       }
       ctx = saved;
       if (keep_hp > 0.0f) wf32(tgt + kHp, keep_hp);
